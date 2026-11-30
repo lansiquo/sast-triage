@@ -169,15 +169,15 @@ def is_test_path(path: str) -> bool:
     return False
 
 
-# P1: high/critical in runtime code. Fix before merging.
-# P2: high/critical in test code, or medium in runtime code. Schedule it.
-# P3: everything else. Batch it with routine cleanup.
-# A rule that rates its own confidence or likelihood LOW drops one level.
 def severity_rank(severity: str) -> int:
     """1 (low) to 4 (critical); anything unknown ranks as low."""
     return SEVERITY_ORDER.get((severity or "").upper(), 1)
 
 
+# P1: high/critical in runtime code. Fix before merging.
+# P2: high/critical in test code, or medium in runtime code. Schedule it.
+# P3: everything else. Batch it with routine cleanup.
+# A rule that rates its own confidence or likelihood LOW drops one level.
 def priority(severity: str, test_code: bool, confidence: Optional[str] = None,
              likelihood: Optional[str] = None) -> str:
     high = severity in {"CRITICAL", "HIGH"}
