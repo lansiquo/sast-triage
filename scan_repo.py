@@ -667,11 +667,14 @@ def main(argv=None):
         print('error: file names that are not valid UTF-8 cannot be scanned, no result issued: ' + ', '.join(not_utf8),
               file=sys.stderr)
         return ERROR
-    try:
-        too_large = [name for name in files if checked(os.stat, root / name).st_size > MAX_FILE_BYTES]
-    except Unchecked as error:   # the file changed after it was listed
-        print(f'error: a source file {error.reason}, no result issued.', file=sys.stderr)
-        return ERROR
+    too_large = []
+    for name in files:
+        try:
+            if checked(os.stat, root / name).st_size > MAX_FILE_BYTES:
+                too_large.append(name)
+        except Unchecked as error:   # the file changed after it was checked
+            print(f'error: source file {log_safe(name)} {error.reason}, no result issued.', file=sys.stderr)
+            return ERROR
     if too_large:
         print('error: over the 1 MiB per-file scan limit, no result issued: ' + log_safe(', '.join(too_large)),
               file=sys.stderr)
