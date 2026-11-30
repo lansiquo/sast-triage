@@ -275,6 +275,23 @@ def test_gate_fails_only_on_findings_that_are_new_and_p1():
     assert gate(triage([finding('app.py', 2)], {'app.py': {2}})) == 'failure'
 
 
+def test_one_flaw_on_a_line_is_reported_once_per_label_and_a_new_finding_is_never_dropped():
+    flaw = {'cwe': 'CWE-95'}
+    # Two rules on one first line and CWE, both new: only the more severe is kept.
+    kept = triage([finding('app.js', 1, severity='MEDIUM', rule_id='js-weak', **flaw),
+                   finding('app.js', 1, 2, rule_id='js-strong', **flaw)], {'app.js': {1}})
+    assert [(f['rule_id'], f['new']) for f in kept] == [('js-strong', True)]
+    # A pre-existing finding never stands in for a new one, whichever is more severe or listed first.
+    for severities in (('HIGH', 'HIGH'), ('CRITICAL', 'HIGH'), ('HIGH', 'MEDIUM')):
+        for order in (1, -1):
+            old = finding('app.js', 1, severity=severities[0], rule_id='js-old', **flaw)
+            new = finding('app.js', 1, 2, severity=severities[1], rule_id='js-new', **flaw)
+            ranked = triage([old, new][::order], {'app.js': {2}})
+            assert sorted((f['rule_id'], f['new']) for f in ranked) == [('js-new', True), ('js-old', False)]
+    assert gate(triage([finding('app.js', 1, rule_id='js-old', **flaw), finding('app.js', 1, 2, rule_id='js-new', **flaw)],
+                       {'app.js': {2}})) == 'failure'
+
+
 def test_summary_lists_at_most_ten_new_p1_findings():
     _, md = summarize_findings(triage([finding('app.py', n) for n in range(1, 13)], {'app.py': None}))
     assert md.count('`app.py:') == 10 and '- and 2 more' in md
