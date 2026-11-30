@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -523,10 +524,49 @@ def reached_through_a_link(root):
     return 'web/app.js'
 
 
-# A link's text is not the code it leads to: a changed source path that is a link, or is reached through one,
-# stops a --base scan (exit 2), as the GitHub App's check stops, and the error names it.
+def through_a_self_loop(root):
+    shutil.rmtree(root / 'web')                            # web/app.js is committed; web now leads to itself
+    (root / 'web').symlink_to('web')
+    return 'web/app.js'
+
+
+def through_a_two_link_loop(root):
+    shutil.rmtree(root / 'web')
+    (root / 'web').symlink_to('loop')
+    (root / 'loop').symlink_to('web')
+    return 'web/app.js'
+
+
+def through_a_loop_in_a_linked_folder(root):
+    shutil.rmtree(root / 'web')
+    (root / 'real').mkdir()
+    (root / 'web').symlink_to('real/back')                 # a link to a folder's link, which leads back
+    (root / 'real/back').symlink_to('../web')
+    return 'web/app.js'
+
+
+def in_a_folder_that_cannot_be_searched(root):
+    if os.geteuid() == 0:
+        pytest.skip('root searches any folder')
+    (root / 'web').chmod(0)
+    return 'web/app.js'
+
+
+# A path that can't be resolved or checked (a link loop, a folder that can't be searched) is not read as code.
+UNCHECKABLE = [through_a_self_loop, through_a_two_link_loop, through_a_loop_in_a_linked_folder,
+               in_a_folder_that_cannot_be_searched]
+
+
+def searchable_again(root):
+    if not (root / 'web').is_symlink():
+        (root / 'web').chmod(0o755)
+
+
+# A link's text is not the code it leads to: a changed source path that is a link, is reached through one, or
+# can't be checked, stops a --base scan (exit 2), as the GitHub App's check stops, and the error names it.
 @pytest.mark.parametrize('link, committed', [(link_to_payload, True), (link_to_nothing, True),
-                                             (link_to_folder, True), (reached_through_a_link, False)])
+                                             (link_to_folder, True), (reached_through_a_link, False),
+                                             *[(case, False) for case in UNCHECKABLE]])
 def test_base_exits_with_two_and_names_a_changed_source_file_that_is_a_symbolic_link(tmp_path, capsys, link,
                                                                                      committed):
     root = repository(tmp_path / 'repo')
@@ -534,12 +574,29 @@ def test_base_exits_with_two_and_names_a_changed_source_file_that_is_a_symbolic_
     if committed:
         git(root, 'add', '.')
         git(root, 'commit', '-q', '-m', 'link')
-    for output in ([], ['--json']):
-        assert scan_repo.main([str(root), '--base', 'main', *output]) == 2
-        captured = capsys.readouterr()
-        assert captured.out == ''
-        assert ('changed source files are symbolic links or are reached through one, no result issued: '
-                + name) in captured.err
+    try:
+        for output in ([], ['--json']):
+            assert scan_repo.main([str(root), '--base', 'main', *output]) == 2
+            captured = capsys.readouterr()
+            assert captured.out == ''
+            assert ('changed source files are symbolic links or are reached through one, no result issued: '
+                    + name) in captured.err
+    finally:
+        searchable_again(root)
+
+
+# A full scan lists such a tracked source file as skipped, with the reason, and scans the rest.
+@pytest.mark.parametrize('case', UNCHECKABLE)
+def test_full_scan_lists_a_source_file_that_cannot_be_checked_and_scans_the_rest(tmp_path, capsys, case):
+    root = repository(tmp_path / 'repo')
+    name = case(root)
+    try:
+        assert scan_repo.main([str(root), '--json']) == 1      # the new P1 in src/legacy.py
+        report = json.loads(capsys.readouterr().out)
+    finally:
+        searchable_again(root)
+    assert report['files'] == ['src/cache.py', 'src/legacy.py', 'src/untouched.py']
+    assert [entry['path'] for entry in report['skipped_paths']] == [name]
 
 
 def test_base_exits_with_two_when_a_changed_file_is_missing_from_the_working_tree(tmp_path, capsys):
