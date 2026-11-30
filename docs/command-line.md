@@ -77,10 +77,12 @@ output, is not scanned; a submodule or nested repository is not either. If git f
 exit status 2. Outside a work tree every other folder is read.
 
 Symbolic links are never followed. A link with a Python, JavaScript or TypeScript file name (whatever it
-leads to, or if it leads nowhere), a link to a folder, and a file reached through a linked folder are
-skipped and named with the reason `symbolic link`. A source file whose path can't be checked, such as one
-behind a link loop or in a folder that can't be searched, is skipped and named with the reason
-`cannot be checked` and the error.
+leads to, or if it leads nowhere), a link to a folder, a link loop (a link that leads back to itself, which
+might be a folder) and a file reached through a linked folder are skipped and named with the reason
+`symbolic link`. A source file whose path can't be checked, such as one behind a link loop, in a folder that
+can't be searched or with a name too long for the file system, is skipped and named with the reason
+`cannot be checked` and the error. Whatever error the file system gives, the file is never read and never
+left out without being named.
 
 The report, the Markdown summary and `--json` (`skipped_paths`, each with a `reason`) name what these rules
 left out, for example `Skipped: sast-venv/ (virtual environment), 3 paths git ignores.` The scanned
@@ -89,7 +91,7 @@ directory is named `./`, and a folder whose tracked files were scanned is marked
 With `--base`, changed files in `vendor`, `dist`, `build` and `coverage` are scanned too, as the GitHub
 App scans them. Changed files it still skips are listed. A changed Python, JavaScript or TypeScript file
 that is a symbolic link, is reached through one or can't be checked (a link loop, a folder that can't be
-searched) is never skipped: the scan stops with exit status 2 and names it with the reason, as the GitHub App's check fails on it. A `--base` ref that names more than one ref, such as a
+searched, a name over the file system's limits, any other file-system error) is never skipped: the scan stops with exit status 2 and names it with the reason, as the GitHub App's check fails on it. A `--base` ref that names more than one ref, such as a
 tag `origin/main` beside the remote-tracking branch `origin/main`, also stops the scan with exit status 2;
 give the full name, such as `refs/remotes/origin/main`, which is what the GitHub Action passes for a pull
 request. The project's git diff helpers are not used.
@@ -116,7 +118,7 @@ it.
 |---|---|
 | 0 | The gate passes: no new P1 finding, or nothing to scan |
 | 1 | The gate fails: at least one new P1 finding |
-| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked with `--base`, a folder that can't be read, an incomplete scan, or a `--markdown` or `--sarif` destination that can't be written |
+| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, or a `--markdown` or `--sarif` destination that can't be written |
 
 With exit status 2 no result is issued:
 

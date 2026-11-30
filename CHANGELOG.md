@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- **`--base` scans now stop with exit status 2 and name a changed Python, JavaScript or TypeScript file that is a symbolic link or can't be checked, as the GitHub App's check does, and full scans list the linked or uncheckable source files and folders they skip.** For example, a changed `web/app.js` behind a link loop stops the scan with exit status 2, with no traceback. (GHSA-j5vv-6m5c-mfhx)
+- **`--base` scans now stop with exit status 2 and name a changed Python, JavaScript or TypeScript file that is a symbolic link or can't be checked, as the GitHub App's check does, and full scans list the linked or uncheckable source files and folders they skip.** For example, a changed `web/app.js` behind a link loop, or a changed path over 4,096 characters, stops the scan with exit status 2, with no traceback, and a full scan of a folder lists a link loop as `symbolic link`. (GHSA-j5vv-6m5c-mfhx)
 - **A new finding is no longer merged into a pre-existing finding with the same CWE that starts on the same line; each is reported.** (GHSA-j5vv-6m5c-mfhx)
 - **The GitHub Action now passes a pull request's base branch by its full ref name, and `--base` stops with exit status 2 on a ref name that matches more than one ref.** (GHSA-j5vv-6m5c-mfhx)
 - **The `py-subprocess-shell-true` rule now also flags `subprocess.check_call` with `shell=True`, `subprocess.getoutput` and `subprocess.getstatusoutput`, and `py-tarfile-extractall` flags `extractall` on an archive assigned from `tarfile.open` first.** (GHSA-j5vv-6m5c-mfhx)

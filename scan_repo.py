@@ -55,6 +55,43 @@ def scannable(path: str, excluded=EXCLUDED_DIRS) -> bool:
     return is_source_path(parts[-1]) and not MINIFIED.search(parts[-1]) and not any(p in excluded for p in parts[:-1])
 
 
+class Unchecked(Exception):
+    """A file-system call on a scanned or changed path failed. `reason` names the error; `missing` is True when
+    the path does not exist (FileNotFoundError)."""
+
+    def __init__(self, reason, missing=False):
+        super().__init__(reason)
+        self.reason, self.missing = reason, missing
+
+
+def checked(call, *args):
+    """Return call(*args), a file-system call on a scanned or changed path: the one way scan_repo.py makes one.
+
+    Any OSError or RuntimeError (a name too long, a link loop, a folder that can't be searched, an I/O error)
+    raises Unchecked, so no such path is ever read as an answer: the caller stops a --base scan with exit status 2
+    or lists the path as skipped. Callers use os.stat and os.lstat, not pathlib's is_file(), is_dir() or
+    is_symlink(), which return False for some of these errors.
+    """
+    try:
+        return call(*args)
+    except (OSError, RuntimeError) as error:
+        raise Unchecked(f'cannot be checked: {getattr(error, "strerror", None) or error}',
+                        isinstance(error, FileNotFoundError)) from error
+
+
+def is_mode(path, test, follow=True) -> bool:
+    """test(mode) for the file at `path` (os.stat, or os.lstat with follow=False); False when it does not exist.
+
+    Any other error raises Unchecked (checked()).
+    """
+    try:
+        return test(checked(os.stat if follow else os.lstat, path).st_mode)
+    except Unchecked as error:
+        if error.missing:
+            return False
+        raise
+
+
 def unreadable_path(root: Path, path: str):
     """Why the file at `path` under `root` is not read as code, or None.
 
@@ -63,16 +100,25 @@ def unreadable_path(root: Path, path: str):
     path never raises and is never read as an ordinary file. A missing part gives None: the file is gone.
     """
     file = root
-    for part in path.split('/'):
-        file = file / part
-        try:
-            if stat.S_ISLNK(os.lstat(file).st_mode):
+    try:
+        for part in path.split('/'):
+            file = file / part
+            if stat.S_ISLNK(checked(os.lstat, file).st_mode):
                 return LINKED
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as error:
-            return f'cannot be checked: {error.strerror}'
+    except Unchecked as error:
+        return None if error.missing else error.reason
     return None
+
+
+def linked_folder(file: Path):
+    """For a symbolic link: '/' when it leads to a folder, '' when it can't be followed (a link loop), else None.
+
+    A link that leads to a folder or can't be followed is listed whatever its name; '/' marks a folder.
+    """
+    try:
+        return '/' if is_mode(file, stat.S_ISDIR) else None
+    except Unchecked:
+        return ''
 
 
 class DiffError(Exception):
@@ -232,7 +278,10 @@ def base_findings(root: Path, base: str, previous: dict, config: str, timeout: i
         staging = Path(temporary).resolve()
         staged = {}   # base path -> the head paths that came from it
         for path, old in sorted(previous.items()):
-            target = (staging / old).resolve()
+            try:
+                target = checked((staging / old).resolve)
+            except Unchecked:
+                continue
             if not is_source_path(old) or not target.is_relative_to(staging) or target == staging:
                 continue
             try:
@@ -241,8 +290,11 @@ def base_findings(root: Path, base: str, previous: dict, config: str, timeout: i
                 continue
             if len(content) > MAX_FILE_BYTES:
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            try:
+                checked(target.parent.mkdir, 0o777, True, True)
+                checked(target.write_bytes, content)
+            except Unchecked:
+                continue
             staged.setdefault(old, []).append(path)
         if staged:
             try:
@@ -258,9 +310,16 @@ def base_findings(root: Path, base: str, previous: dict, config: str, timeout: i
 
 
 def environment(folder: Path):
-    """Why a full scan leaves the folder out as installed Python packages, or None."""
-    if (folder / 'pyvenv.cfg').is_file():
-        return 'virtual environment'
+    """Why a full scan leaves the folder out as installed Python packages, or None.
+
+    A pyvenv.cfg that can't be checked never leaves the folder out: it is read, and a folder that can't be
+    listed stops the scan, while each file in it is checked on its own.
+    """
+    try:
+        if is_mode(folder / 'pyvenv.cfg', stat.S_ISREG):
+            return 'virtual environment'
+    except Unchecked:
+        pass
     return 'installed Python packages' if folder.name in PACKAGE_DIRS else None
 
 
@@ -279,14 +338,16 @@ def source_files(root: Path):
     left out (a link with a source file name or to a folder, and a file reached through a link, are listed), and
     so are virtual environments and package folders (environment()), the scan root included; in a work tree only
     their untracked files are, so committed content can't hide committed code.
-    Returns (files, [(path, reason)]). A folder that can't be listed raises OSError, and a git failure raises DiffError.
+    Returns (files, [(path, reason)]). A folder that can't be listed raises OSError, a .git that can't be checked
+    raises Unchecked, and a git failure raises DiffError.
     """
     def unreadable(error):
         raise error   # a folder that can't be listed must not be skipped silently
 
     found, skipped = [], set()
     # A work tree, as git finds one: a .git file (a linked work tree or a submodule) or a .git folder with a HEAD.
-    if not any((folder / '.git').is_file() or (folder / '.git' / 'HEAD').is_file() for folder in (root, *root.parents)):
+    if not any(is_mode(folder / '.git', stat.S_ISREG) or is_mode(folder / '.git' / 'HEAD', stat.S_ISREG)
+               for folder in (root, *root.parents)):
         reason = environment(root)
         if reason:   # the scan root itself: nothing in it is read
             return [], [('./', reason)]
@@ -294,22 +355,32 @@ def source_files(root: Path):
             kept = []
             for name in folders:
                 folder = Path(directory, name)
-                reason = None if name in EXCLUDED_DIRS else LINKED if folder.is_symlink() else environment(folder)
+                try:
+                    reason = None if name in EXCLUDED_DIRS else LINKED if is_mode(folder, stat.S_ISLNK, follow=False) \
+                        else environment(folder)
+                except Unchecked as error:
+                    reason = error.reason
                 if reason:
                     skipped.add((printable(folder.relative_to(root).as_posix()) + '/', reason))
                 elif name not in EXCLUDED_DIRS:
                     kept.append(name)
             folders[:] = kept
-            for name in files:
+            for name in files:   # os.walk lists a link to a folder here when it can't follow it (a link loop)
                 path = Path(directory, name)
-                if not is_source_path(name) or MINIFIED.search(name):
-                    continue
                 relative = path.relative_to(root).as_posix()
                 reason = unreadable_path(root, relative)
+                if not is_source_path(name) or MINIFIED.search(name):   # listed only if a link to a folder or a loop
+                    mark = linked_folder(path) if reason == LINKED and name not in EXCLUDED_DIRS else None
+                    if mark is not None:
+                        skipped.add((printable(relative) + mark, reason))
+                    continue
+                try:
+                    if not reason and is_mode(path, stat.S_ISREG):
+                        found.append(relative)
+                except Unchecked as error:
+                    reason = error.reason
                 if reason:
                     skipped.add((printable(relative), reason))
-                elif path.is_file():
-                    found.append(relative)
         return sorted(found), sorted(skipped)
     # The -z lists are bytes, so every name is read exactly as git lists it (os.fsdecode, as os.walk reads it).
     def names(listing):
@@ -339,12 +410,17 @@ def source_files(root: Path):
             skipped.add((printable(folder) + '/' if folder else './', reason))
             continue
         file = root / path   # a tracked file may be gone, or replaced by a link or reached through one
-        reason = unreadable_path(root, path)
-        if not reason and file.is_dir():   # git lists a submodule or nested repository, not its files
+        reason, mode = unreadable_path(root, path), 0
+        try:
+            mode = 0 if reason else checked(os.stat, file).st_mode
+        except Unchecked as error:
+            reason = None if error.missing else error.reason
+        mark = linked_folder(file) if reason == LINKED else None
+        if stat.S_ISDIR(mode):   # git lists a submodule or nested repository, not its files
             skipped.add((printable(path) + '/', 'separate git repository'))
-        elif reason and (scannable(path) or os.path.isdir(file)):   # isdir is False, never an error, if unsure
-            skipped.add((printable(path) + ('/' if os.path.isdir(file) else ''), reason))
-        elif scannable(path) and file.is_file():
+        elif reason and (scannable(path) or mark is not None):
+            skipped.add((printable(path) + (mark or ''), reason))
+        elif scannable(path) and stat.S_ISREG(mode):
             found.append(path)
     inside = None   # the last ignored folder listed: git lists what is in it after it, and it stands for them
     for path in sorted(os.fsdecode(name) for name in ignored.split(b'\0') if name):
@@ -540,11 +616,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.github_annotations and args.json:
         parser.error('--github-annotations cannot be used with --json: the commands would not be JSON')
-    if not args.directory.is_dir():
-        parser.error(f'not a directory: {args.directory}')
+    try:
+        if not is_mode(args.directory, stat.S_ISDIR):
+            parser.error(f'not a directory: {args.directory}')
+        root = checked(args.directory.resolve)
+    except Unchecked as error:
+        parser.error(f'{args.directory}: {error.reason}')
     if args.base == '':   # every check below reads an empty ref as "no --base", which would run a full scan
         parser.error('--base needs a git ref; leave out --base for a full scan')
-    root = args.directory.resolve()
     previous, skipped, left_out = {}, [], []
     if args.base:
         try:
@@ -555,13 +634,21 @@ def main(argv=None):
             return ERROR
         # A link's own text is not the code it leads to, so a changed source file that is a symbolic link,
         # is reached through one or can't be checked, stops the scan, as a link stops the GitHub App's check.
-        unreadable = [f'{p} ({problem})' for p in sorted(changed) if (problem := unreadable_path(root, p))]
+        unreadable, missing = [], []
+        for p in sorted(changed):
+            problem = unreadable_path(root, p)
+            try:
+                if not problem and not is_mode(root / p, stat.S_ISREG):
+                    missing.append(p)
+            except Unchecked as error:   # a name too long, or a part of it that is: never a crash
+                problem = error.reason
+            if problem:
+                unreadable.append(f'{p} ({problem})')
         if unreadable:
             print('error: changed source files are symbolic links, are reached through one or cannot be checked, '
                   'no result issued: ' + log_safe(', '.join(unreadable)), file=sys.stderr)
             return ERROR
         files = sorted(changed)
-        missing = [p for p in files if not (root / p).is_file()]
         if missing:
             print('error: changed files are missing from the working tree, no result issued: '
                   + log_safe(', '.join(missing)), file=sys.stderr)
@@ -569,7 +656,7 @@ def main(argv=None):
     else:
         try:
             files, left_out = source_files(root)
-        except (OSError, DiffError) as error:
+        except (OSError, DiffError, Unchecked) as error:
             print(f'error: cannot list the project files, no result issued.\n{log_safe(str(error), lines=True)}',
                   file=sys.stderr)
             return ERROR
@@ -580,7 +667,11 @@ def main(argv=None):
         print('error: file names that are not valid UTF-8 cannot be scanned, no result issued: ' + ', '.join(not_utf8),
               file=sys.stderr)
         return ERROR
-    too_large = [name for name in files if (root / name).stat().st_size > MAX_FILE_BYTES]
+    try:
+        too_large = [name for name in files if checked(os.stat, root / name).st_size > MAX_FILE_BYTES]
+    except Unchecked as error:   # the file changed after it was listed
+        print(f'error: a source file {error.reason}, no result issued.', file=sys.stderr)
+        return ERROR
     if too_large:
         print('error: over the 1 MiB per-file scan limit, no result issued: ' + log_safe(', '.join(too_large)),
               file=sys.stderr)
