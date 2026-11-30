@@ -117,6 +117,7 @@ def test_symbolic_links_are_not_followed_and_are_listed(tmp_path, capsys, in_git
     (root / 'linked').symlink_to(outside / 'lib')              # a folder: listed
     (root / 'gone.py').symlink_to(outside / 'missing.py')      # leads nowhere: listed
     (root / 'readme').symlink_to(root / 'notes.txt')           # neither: not listed
+    (root / 'loop').symlink_to('loop')                         # a link loop, which might be a folder: listed
     if in_git:
         git(root, 'init', '-q', '-b', 'main')
         git(root, 'add', '.')
@@ -125,10 +126,10 @@ def test_symbolic_links_are_not_followed_and_are_listed(tmp_path, capsys, in_git
     report = json.loads(capsys.readouterr().out)
     assert report['files'] == ['app.js']
     assert report['skipped_paths'] == [{'path': path, 'reason': 'symbolic link'}
-                                       for path in ('gone.py', 'linked.js', 'linked/')]
+                                       for path in ('gone.py', 'linked.js', 'linked/', 'loop')]
     assert scan_repo.main([str(root)]) == 0
-    assert 'Skipped: gone.py (symbolic link), linked.js (symbolic link), linked/ (symbolic link).' in \
-        capsys.readouterr().out
+    assert 'Skipped: gone.py (symbolic link), linked.js (symbolic link), linked/ (symbolic link), ' \
+        'loop (symbolic link).' in capsys.readouterr().out
 
 
 # A full scan leaves out installed Python packages under any folder name, the scan root included, and, in a git
@@ -585,9 +586,10 @@ def test_base_exits_with_two_and_names_a_changed_source_file_that_is_a_symbolic_
         searchable_again(root)
 
 
-# A full scan lists such a tracked source file as skipped, with the reason, and scans the rest.
-@pytest.mark.parametrize('case', UNCHECKABLE)
-def test_full_scan_lists_a_source_file_that_cannot_be_checked_and_scans_the_rest(tmp_path, capsys, case):
+# A full scan lists such a tracked source file as skipped, with the reason, and scans the rest; the untracked
+# links of a loop are listed too, as links.
+@pytest.mark.parametrize('case, links', list(zip(UNCHECKABLE, [['web'], ['loop', 'web'], ['real/back', 'web'], []])))
+def test_full_scan_lists_a_source_file_that_cannot_be_checked_and_scans_the_rest(tmp_path, capsys, case, links):
     root = repository(tmp_path / 'repo')
     name = case(root)
     try:
@@ -596,7 +598,78 @@ def test_full_scan_lists_a_source_file_that_cannot_be_checked_and_scans_the_rest
     finally:
         searchable_again(root)
     assert report['files'] == ['src/cache.py', 'src/legacy.py', 'src/untouched.py']
-    assert [entry['path'] for entry in report['skipped_paths']] == [name]
+    assert [entry['path'] for entry in report['skipped_paths']] == sorted([name, *links])
+    assert all(entry['reason'] == 'symbolic link' or entry['reason'].startswith('cannot be checked: ')
+               for entry in report['skipped_paths'])
+
+
+def commit_unchecked_out(root, path, content):
+    """Commit `path` from git's object store alone: a path too long to check out exists only in git history."""
+    blob = subprocess.run(['git', '-C', str(root), 'hash-object', '-w', '--stdin'], input=content, text=True,
+                          capture_output=True, check=True).stdout.strip()
+    git(root, 'update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
+    git(root, 'commit', '-q', '-m', 'long path')
+
+
+# A changed path whose name is too long for the file system (over 4,096 characters in all, or one part over the
+# 255-byte name limit) can't be checked: --base stops with exit status 2 and names it, never a traceback.
+@pytest.mark.parametrize('path', ['src/' + '/'.join(['d' * 200] * 21) + '/handler.py', 'src/' + 'n' * 300 + '.py'],
+                         ids=['path-over-4096', 'name-over-255'])
+def test_base_exits_with_two_and_names_a_changed_path_too_long_to_check(tmp_path, capsys, path):
+    root = repository(tmp_path)
+    commit_unchecked_out(root, path, 'import os\nos.system(cmd)\n')
+    assert len(path) > 4096 or len(path.split('/')[-1]) > 255
+    assert scan_repo.main([str(root), '--base', 'main', '--json']) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert f'no result issued: {path} (cannot be checked: File name too long)' in captured.err
+
+
+# A base version whose name is too long to place in the scan's temporary folder is left out, so the findings
+# of the file it was renamed to count as new (exit 1), never a traceback.
+def test_base_rename_from_a_name_too_long_to_place_counts_its_findings_as_new(tmp_path, capsys):
+    root = repository(tmp_path)
+    git(root, 'switch', '-q', 'main')
+    body = ''.join(f'value_{i} = {i}\n' for i in range(30))
+    commit_unchecked_out(root, 'src/' + 'n' * 300 + '.py', body + 'import os\nos.system(cmd)\n')
+    git(root, 'switch', '-q', '-c', 'rename')
+    git(root, 'rm', '-q', '--cached', 'src/' + 'n' * 300 + '.py')
+    project(root, {'src/renamed.py': body + 'import os\nos.system(cmd)\nvalue = 1\n'})
+    git(root, 'add', 'src/renamed.py')
+    git(root, 'commit', '-q', '-m', 'rename')
+    assert scan_repo.main([str(root), '--base', 'main', '--json']) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report['files'] == ['src/renamed.py']
+    assert [(f['rule_id'], f['new']) for f in report['findings']] == [('py-os-system', True)]
+
+
+# Every check of a scanned or changed path goes through scan_repo.checked(): whatever the file system raises
+# (a name too long, a link loop, no permission, an I/O error), --base stops with exit status 2 and names the
+# path, and a full scan lists it as skipped and scans the rest. Never a traceback, never a silent drop.
+@pytest.mark.parametrize('code', [errno.ENAMETOOLONG, errno.ELOOP, errno.EACCES, errno.EIO],
+                         ids=['ENAMETOOLONG', 'ELOOP', 'EACCES', 'EIO'])
+@pytest.mark.parametrize('base', [True, False], ids=['base', 'full-scan'])
+def test_any_file_system_error_on_a_scanned_path_fails_closed(tmp_path, monkeypatch, capsys, code, base):
+    root = repository(tmp_path / 'repo')
+    target = str(root / ('web/app.js' if base else 'src/legacy.py'))
+    real_stat = os.stat
+
+    def failing_stat(path, *args, **kwargs):
+        if os.fspath(path) == target:
+            raise OSError(code, os.strerror(code), target)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', failing_stat)
+    reason = f'cannot be checked: {os.strerror(code)}'
+    if base:
+        assert scan_repo.main([str(root), '--base', 'main', '--json']) == 2
+        captured = capsys.readouterr()
+        assert captured.out == '' and f'no result issued: web/app.js ({reason})' in captured.err
+    else:
+        assert scan_repo.main([str(root), '--json']) == 1      # src/legacy.py is not read; the rest is
+        report = json.loads(capsys.readouterr().out)
+        assert report['files'] == ['src/cache.py', 'src/untouched.py', 'web/app.js']
+        assert report['skipped_paths'] == [{'path': 'src/legacy.py', 'reason': reason}]
 
 
 def test_base_exits_with_two_when_a_changed_file_is_missing_from_the_working_tree(tmp_path, capsys):
