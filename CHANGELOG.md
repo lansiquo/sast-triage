@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`--base` scans now stop with exit status 2 and name a changed Python, JavaScript or TypeScript file that is a symbolic link, as the GitHub App's check does, and full scans list the linked source files and folders they skip.** (GHSA-j5vv-6m5c-mfhx)
+- **A new finding is no longer merged into a pre-existing finding with the same CWE that starts on the same line; each is reported.** (GHSA-j5vv-6m5c-mfhx)
+- **The GitHub Action now passes a pull request's base branch by its full ref name, and `--base` stops with exit status 2 on a ref name that matches more than one ref.** (GHSA-j5vv-6m5c-mfhx)
+- **The `py-subprocess-shell-true` rule now also flags `subprocess.check_call` with `shell=True`, `subprocess.getoutput` and `subprocess.getstatusoutput`, and `py-tarfile-extractall` flags `extractall` on an archive assigned from `tarfile.open` first.** (GHSA-j5vv-6m5c-mfhx)
+
 ## [2.6.4] - 2026-11-15
 ### Changed
 - **The documents in `deploy/` still gated the scanner on Semgrep 1.182.1, kept Opengrep as the preferred candidate, did not say how GitHub reaches the webhook and had `/health` and `/ready` checked over HTTPS; they now agree with decisions 0001 and 0002.** Documentation only. For example, `deploy/README.md`, gate 3, now names Semgrep 1.79.0 from the existing `semgrep==1.79.0` pin and the five compatibility results of decision 0002, including all 41 rules; its release checks now check `/health` and `/ready` on the host at `127.0.0.1:8000`, because GitHub reaches only `/webhook`, through a tunnel the VM opens outbound with no inbound port; and the installation is described as covering all the account's repositories today, with decision 0001 narrowing it to the scanned repositories. Past evaluations keep their results: `deploy/mini-pc-scanner-evaluation.md`, `deploy/scanner-security-review.md`, `deploy/production-readiness.md` and `deploy/backend-checkpoint.md` gain notes dated 2026-11-15 saying that decision 0002 superseded their recommendation and that their 15-rule and 1.182.1 results are not evidence for 1.79.0 and its 41 rules, and the Opengrep signature check is no longer listed as a go-live step. Every approval gate stays closed and nothing is deployed, built or set up; no code, dependency, scan result or exit status changes. [W-sast-triage-49]

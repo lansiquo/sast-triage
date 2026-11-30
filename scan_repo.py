@@ -42,6 +42,7 @@ CHANGED_EXCLUDED_DIRS = ('.git', '.hg', '.svn', '.venv', 'venv', '__pycache__', 
 # file, and pip installs into site-packages and dist-packages folders. A full scan leaves them out and lists them.
 PACKAGE_DIRS = ('site-packages', 'dist-packages')
 IGNORED = 'ignored by git'   # the reason given for a path a full scan in a git work tree leaves out
+LINKED = 'symbolic link'   # the reason given for a source file or folder a full scan leaves out as a link
 MINIFIED = re.compile(r'\.min\.[cm]?js$')
 MAX_FILE_BYTES = 1024 * 1024   # the runner's per-file limit
 RULE_COUNT = len(re.findall(r'^  - id: ', OFFLINE_RULESET, re.M))
@@ -62,10 +63,11 @@ class DiffError(Exception):
         self.status = status
 
 
-def git(root: Path, *args: str, binary: bool = False):
+def git(root: Path, *args: str, binary: bool = False, strict: bool = False):
     """Run git in the project without external diff drivers, text conversion or pagers.
 
     Returns its output as text, or as bytes with binary=True (for file contents and the -z list of names).
+    With strict=True a warning fails like an error: git still exits 0 when it warns.
     """
     try:
         # The project's own git config must not run anything: no fsmonitor hook, no external diff.
@@ -78,9 +80,11 @@ def git(root: Path, *args: str, binary: bool = False):
         raise DiffError(f'git failed: {error}') from error
     except UnicodeDecodeError as error:   # text output is decoded strictly, so it never reaches the scan garbled
         raise DiffError(f'git {args[0]} output is not valid UTF-8') from error
+    stderr = result.stderr.decode('utf-8', 'replace') if binary else result.stderr
     if result.returncode != 0:
-        stderr = result.stderr.decode('utf-8', 'replace') if binary else result.stderr
         raise DiffError(stderr.strip() or f'git {args[0]} failed', result.returncode)
+    if strict and stderr.strip():
+        raise DiffError(stderr.strip())
     return result.stdout
 
 
@@ -121,6 +125,13 @@ def changes_since(root: Path, base: str):
             raise
         raise DiffError(f'{base} is not a commit in this checkout. Check the ref name, or fetch the base branch '
                         'first (`git fetch`); in GitHub Actions, check out with `fetch-depth: 0`.') from error
+    # A name that matches more than one ref (a tag named origin/main beside the branch) resolves by git's
+    # order, not necessarily to the branch meant, so git's warning stops the scan.
+    try:
+        git(root, '-c', 'core.warnAmbiguousRefs=true', 'rev-parse', '--verify', f'{base}^{{commit}}', strict=True)
+    except DiffError as error:
+        raise DiffError(f'{error}\n{base} may not name the base meant: give the full ref name, for example '
+                        'refs/remotes/origin/main.') from error
     try:
         git(root, 'merge-base', base, 'HEAD')
     except DiffError as error:
@@ -245,8 +256,9 @@ def source_files(root: Path):
     `git ls-files --cached --others --exclude-standard` lists: tracked files, even if an ignore pattern
     matches them, and untracked files git does not ignore. What git ignores is left out and listed. Outside a
     work tree every folder is read. Either way the EXCLUDED_DIRS folders, minified files and symbolic links are
-    left out, and so are virtual environments and package folders (environment()), the scan root included; in a
-    work tree only their untracked files are, so committed content can't hide committed code.
+    left out (a link with a source file name or to a folder, and a file reached through a link, are listed), and
+    so are virtual environments and package folders (environment()), the scan root included; in a work tree only
+    their untracked files are, so committed content can't hide committed code.
     Returns (files, [(path, reason)]). A folder that can't be listed raises OSError, and a git failure raises DiffError.
     """
     def unreadable(error):
@@ -262,7 +274,7 @@ def source_files(root: Path):
             kept = []
             for name in folders:
                 folder = Path(directory, name)
-                reason = None if name in EXCLUDED_DIRS or folder.is_symlink() else environment(folder)
+                reason = None if name in EXCLUDED_DIRS else LINKED if folder.is_symlink() else environment(folder)
                 if reason:
                     skipped.add((printable(folder.relative_to(root).as_posix()) + '/', reason))
                 elif name not in EXCLUDED_DIRS:
@@ -270,7 +282,11 @@ def source_files(root: Path):
             folders[:] = kept
             for name in files:
                 path = Path(directory, name)
-                if is_source_path(name) and not MINIFIED.search(name) and not path.is_symlink() and path.is_file():
+                if not is_source_path(name) or MINIFIED.search(name):
+                    continue
+                if path.is_symlink():
+                    skipped.add((printable(path.relative_to(root).as_posix()), LINKED))
+                elif path.is_file():
                     found.append(path.relative_to(root).as_posix())
         return sorted(found), sorted(skipped)
     # The -z lists are bytes, so every name is read exactly as git lists it (os.fsdecode, as os.walk reads it).
@@ -301,9 +317,12 @@ def source_files(root: Path):
             skipped.add((printable(folder) + '/' if folder else './', reason))
             continue
         file = root / path   # a tracked file may be gone, or replaced by a link or reached through one
-        if file.is_dir() and not file.is_symlink():   # git lists a submodule or nested repository, not its files
+        linked = file.is_symlink() or file.resolve() != file
+        if file.is_dir() and not linked:   # git lists a submodule or nested repository, not its files
             skipped.add((printable(path) + '/', 'separate git repository'))
-        elif scannable(path) and file.is_file() and file.resolve() == file:
+        elif linked and (scannable(path) or file.is_dir()):
+            skipped.add((printable(path) + ('/' if file.is_dir() else ''), LINKED))
+        elif scannable(path) and file.is_file():
             found.append(path)
     inside = None   # the last ignored folder listed: git lists what is in it after it, and it stands for them
     for path in sorted(os.fsdecode(name) for name in ignored.split(b'\0') if name):
@@ -318,8 +337,8 @@ def source_files(root: Path):
 def skipped_paths(skipped, code=False):
     """The paths a full scan left out, on one line: `sast-venv/ (virtual environment), 3 paths git ignores`.
 
-    Folders of installed packages are named, at most 10 with code=True (the Markdown summary, where each name
-    is code, escaped as in skipped_note()); the paths git ignores are counted. --json lists them all.
+    Folders of installed packages and symbolic links are named, at most 10 with code=True (the Markdown summary,
+    where each name is code, escaped as in skipped_note()); the paths git ignores are counted. --json lists them all.
     """
     folders = [(path, reason) for path, reason in skipped if reason != IGNORED]
     ignored = len(skipped) - len(folders)
@@ -512,7 +531,14 @@ def main(argv=None):
             print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
                   file=sys.stderr)
             return ERROR
-        files = sorted(p for p in changed if not (root / p).is_symlink())
+        # A link's own text is not the code it leads to, so a changed source file that is a symbolic link,
+        # or is reached through one, stops the scan, as it stops the GitHub App's check.
+        linked = sorted(p for p in changed if (root / p).is_symlink() or (root / p).resolve() != root / p)
+        if linked:
+            print('error: changed source files are symbolic links or are reached through one, no result issued: '
+                  + log_safe(', '.join(linked)), file=sys.stderr)
+            return ERROR
+        files = sorted(changed)
         missing = [p for p in files if not (root / p).is_file()]
         if missing:
             print('error: changed files are missing from the working tree, no result issued: '
