@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **Read a SARIF 2.1.0 report from Semgrep or CodeQL into sast-triage findings, with one severity table for imported results (`analyzers/sarif_import.py`).** Nothing uses it yet: the command line, the GitHub Action and the GitHub App read no report until F-3.4, and no output, exit status or rule changes. `load_sarif(data)` takes the report's bytes and returns findings with the same fields as the Semgrep scan, plus `tool` (the run's `tool.driver.name`) and `fingerprint` (its `partialFingerprints` value, or none). A report is read whole or refused: any malformed part raises `SarifImportError` and yields no findings. For example, a `uri` that is absolute, has a scheme, a backslash or a `..` segment before or after percent-decoding (`%2e%2e/x.js`), a line of 0, an end line before the start line, a level such as `critical`, or a report over 16 MiB, nested over 64 levels or with over 100,000 results is refused. A rule's `security-severity` uses GitHub's thresholds (9.0 CRITICAL, 7.0 HIGH, 4.0 MEDIUM, otherwise LOW); without it, level `error` is HIGH, `warning` MEDIUM, and `note` and `none` LOW, so a Semgrep rule at level `error` and a CodeQL rule at 7.8 are both P1 in runtime code. CWE comes from rule tags such as `external/cwe/cwe-079` and `CWE-79: ...`. `docs/triage.md`, "Imported SARIF reports", lists every rule and limit. (F-3.1, F-3.2)
 
 ## [2.6.4] - 2026-11-15
 ### Changed

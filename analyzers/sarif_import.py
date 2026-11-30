@@ -1,0 +1,361 @@
+"""Read a SARIF 2.1.0 report from another scanner (Semgrep, CodeQL) into sast-triage findings.
+
+The report is untrusted input. Everything here is a pure function of its bytes: no network, no
+other files, nothing in it is run. A report is either read whole or refused: any problem raises
+SarifImportError and no finding is returned, never a partial list. docs/triage.md, "Imported SARIF
+reports", lists the rules and limits below.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
+
+# Limits. Exceeding any of them makes the report malformed.
+MAX_BYTES = 16 * 1024 * 1024    # the report file
+MAX_DEPTH = 64                  # JSON nesting of objects and arrays
+MAX_RUNS = 20
+MAX_RESULTS = 100_000           # results in all runs together
+MAX_RULES = 10_000              # rules in all runs and tool components together
+MAX_STRING = 65_536             # characters in any string or object key
+MAX_INTEGER_DIGITS = 15         # digits in any JSON integer
+
+# The one severity table for imported results (F-3.2). A rule's numeric `security-severity`
+# (CodeQL; GitHub code scanning's thresholds) wins; otherwise the SARIF level decides.
+SECURITY_SEVERITY = ((9.0, "CRITICAL"), (7.0, "HIGH"), (4.0, "MEDIUM"), (0.0, "LOW"))
+LEVEL_SEVERITY = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW", "none": "LOW"}
+DEFAULT_LEVEL = "warning"       # SARIF 2.1.0, 3.27.10: no level on the result or its rule
+
+RESULT_KINDS = {"fail", "pass", "review", "open", "notApplicable", "informational"}
+SOURCE_ROOT = "%SRCROOT%"
+
+SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")          # file:, https:, C: (a Windows drive)
+BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+# Control characters (C0, DEL and C1, which include terminal escapes) and the bidirectional
+# formatting characters that can make text read differently from what it is. A message may hold tabs
+# and line breaks; a path, rule id, tool name or fingerprint is one line.
+_FORMATTING = "\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
+UNSAFE_TEXT = re.compile(f"[\x00-\x08\x0b-\x1f{_FORMATTING}]")
+UNSAFE_NAME = re.compile(f"[\x00-\x1f{_FORMATTING}]")
+SECURITY_SEVERITY_TEXT = re.compile(r"^[0-9]{1,2}(?:\.[0-9]{1,3})?$")
+CODEQL_CWE = re.compile(r"^external/cwe/cwe-([0-9]{1,5})$", re.IGNORECASE)
+SEMGREP_CWE = re.compile(r"^CWE-([0-9]{1,5})(?::|$)", re.IGNORECASE)
+SEMGREP_OWASP = re.compile(r"^OWASP-(A[0-9]{2}:[0-9]{4})(?:\s|$)")
+
+
+class SarifImportError(ValueError):
+    """The report is malformed, unsupported or over a limit. It yields no findings.
+
+    The message names where the problem is (run and result numbers) and never repeats the
+    report's own text, so it is safe to print.
+    """
+
+
+def load_sarif(data: bytes) -> List[Dict[str, Any]]:
+    """Turn the bytes of a SARIF 2.1.0 report into findings, in report order.
+
+    Each finding has the keys analyzers.semgrep_runner produces (path, start_line, end_line,
+    severity, rule_id, title, message, fix, cwe, owasp, confidence, likelihood), plus `tool`, the
+    run's tool.driver.name, and `fingerprint`, its partialFingerprints value or None.
+    Only results whose kind is `fail` (the default) are findings.
+    """
+    document = _parse(data)
+    if not isinstance(document, dict) or document.get("version") != "2.1.0":
+        raise SarifImportError("not a SARIF 2.1.0 document")
+    runs = document.get("runs")
+    if not isinstance(runs, list) or not runs or len(runs) > MAX_RUNS:
+        raise SarifImportError(f"runs must be a list of 1 to {MAX_RUNS} runs")
+    findings: List[Dict[str, Any]] = []
+    budget = {"results": MAX_RESULTS, "rules": MAX_RULES}
+    for number, run in enumerate(runs, 1):
+        findings.extend(_read_run(run, f"run {number}", budget))
+    return findings
+
+
+# ---------------------------------- JSON layer ----------------------------------
+
+def _parse(data: bytes) -> Any:
+    """Strict JSON: UTF-8 without a BOM, no NaN or Infinity, no duplicate keys, every limit checked."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise SarifImportError("the report must be bytes")
+    if len(data) > MAX_BYTES:
+        raise SarifImportError(f"the report is over {MAX_BYTES} bytes")
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise SarifImportError("the report starts with a byte order mark")
+    try:
+        text = data.decode("utf-8")
+        document = json.loads(text, object_pairs_hook=_object, parse_constant=_constant,
+                              parse_int=_integer, parse_float=_float)
+    except SarifImportError:
+        raise
+    except (ValueError, RecursionError):   # invalid UTF-8 or JSON, or nested past the parser's own limit
+        raise SarifImportError("the report is not valid UTF-8 JSON") from None
+    _check_depth_and_strings(document)
+    return document
+
+
+def _object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise SarifImportError("an object repeats a key")
+    return result
+
+
+def _constant(name: str) -> Any:
+    raise SarifImportError("NaN and Infinity are not JSON numbers")
+
+
+def _integer(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_INTEGER_DIGITS:
+        raise SarifImportError(f"an integer has more than {MAX_INTEGER_DIGITS} digits")
+    return int(text)
+
+
+def _float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise SarifImportError("a number is out of range")
+    return value
+
+
+def _check_depth_and_strings(document: Any) -> None:
+    """One pass over every value, without recursion: nesting depth and string length."""
+    stack = [(document, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, str):
+            if len(value) > MAX_STRING:
+                raise SarifImportError(f"a string is over {MAX_STRING} characters")
+        elif isinstance(value, (dict, list)):
+            if depth > MAX_DEPTH:
+                raise SarifImportError(f"the report is nested over {MAX_DEPTH} levels")
+            if isinstance(value, dict):
+                stack.extend((key, depth) for key in value)
+                value = value.values()
+            stack.extend((item, depth + 1) for item in value)
+
+
+# ---------------------------------- SARIF layer ---------------------------------
+
+def _read_run(run: Any, where: str, budget: Dict[str, int]) -> List[Dict[str, Any]]:
+    if not isinstance(run, dict):
+        raise SarifImportError(f"{where}: not an object")
+    tool = _object_at(run, "tool", where)
+    driver = _object_at(tool, "driver", where)
+    tool_name = _text(driver.get("name"), f"{where}: tool.driver.name")
+    _check_invocations(run.get("invocations"), where)
+    rules = _rules(tool, where, budget)
+    bases = _uri_bases(run.get("originalUriBaseIds"), where)
+    results = run.get("results")
+    if not isinstance(results, list):
+        raise SarifImportError(f"{where}: results must be a list")   # absent means the tool did not finish
+    budget["results"] -= len(results)
+    if budget["results"] < 0:
+        raise SarifImportError(f"the report has over {MAX_RESULTS} results")
+    findings = []
+    for number, result in enumerate(results, 1):
+        finding = _read_result(result, f"{where}, result {number}", rules, bases)
+        if finding is not None:
+            findings.append(dict(finding, tool=tool_name))
+    return findings
+
+
+def _check_invocations(invocations: Any, where: str) -> None:
+    """A run that reports failure, or an error from the tool, is not a complete scan."""
+    if invocations is None:
+        return
+    if not isinstance(invocations, list):
+        raise SarifImportError(f"{where}: invocations must be a list")
+    for invocation in invocations:
+        if not isinstance(invocation, dict) or invocation.get("executionSuccessful") is not True:
+            raise SarifImportError(f"{where}: the tool did not report a successful run")
+        notes = invocation.get("toolExecutionNotifications", [])
+        if not isinstance(notes, list) or not all(isinstance(note, dict) for note in notes):
+            raise SarifImportError(f"{where}: invalid toolExecutionNotifications")
+        if any(note.get("level") == "error" for note in notes):
+            raise SarifImportError(f"{where}: the tool reported an error")
+
+
+def _rules(tool: Dict[str, Any], where: str, budget: Dict[str, int]) -> Dict[str, Dict[str, Any]]:
+    """Rules by id from tool.driver and tool.extensions (CodeQL query packs). An id may appear once."""
+    components = [tool["driver"]]
+    extensions = tool.get("extensions", [])
+    if not isinstance(extensions, list):
+        raise SarifImportError(f"{where}: tool.extensions must be a list")
+    components.extend(extensions)
+    rules: Dict[str, Dict[str, Any]] = {}
+    for component in components:
+        listed = component.get("rules", []) if isinstance(component, dict) else None
+        if not isinstance(listed, list):
+            raise SarifImportError(f"{where}: rules must be a list")
+        budget["rules"] -= len(listed)
+        if budget["rules"] < 0:
+            raise SarifImportError(f"the report has over {MAX_RULES} rules")
+        for rule in listed:
+            rule_id = _text(rule.get("id") if isinstance(rule, dict) else None, f"{where}: rule id")
+            if rule_id in rules:
+                raise SarifImportError(f"{where}: a rule id appears twice")
+            rules[rule_id] = rule
+    return rules
+
+
+def _uri_bases(declared: Any, where: str) -> Dict[str, str]:
+    """Each usable uriBaseId and the path inside the repository it stands for.
+
+    %SRCROOT% is the repository root whatever its declared value (often the scanner's absolute
+    checkout path). Any other base must be declared with a relative uri ending in "/" that is
+    itself based on nothing or on %SRCROOT%, and so stays inside the repository.
+    """
+    bases = {SOURCE_ROOT: ""}
+    if declared is None:
+        return bases
+    if not isinstance(declared, dict):
+        raise SarifImportError(f"{where}: originalUriBaseIds must be an object")
+    for name, location in declared.items():
+        if name == SOURCE_ROOT:
+            continue
+        if not isinstance(location, dict) or location.get("uriBaseId", SOURCE_ROOT) != SOURCE_ROOT:
+            raise SarifImportError(f"{where}: unsupported originalUriBaseIds entry")
+        uri = location.get("uri")
+        if not isinstance(uri, str) or not uri.endswith("/"):
+            raise SarifImportError(f"{where}: an originalUriBaseIds uri must be relative and end in /")
+        bases[name] = _relative_path(uri[:-1], f"{where}: originalUriBaseIds") + "/"
+    return bases
+
+
+def _read_result(result: Any, where: str, rules: Dict[str, Dict[str, Any]],
+                 bases: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    if not isinstance(result, dict):
+        raise SarifImportError(f"{where}: not an object")
+    kind = result.get("kind", "fail")
+    if kind not in RESULT_KINDS:
+        raise SarifImportError(f"{where}: unknown kind")
+    if kind != "fail":
+        return None   # pass, review, open, notApplicable, informational: not findings
+    rule_ref = result.get("rule", {})
+    if not isinstance(rule_ref, dict):
+        raise SarifImportError(f"{where}: rule must be an object")
+    rule_id = result.get("ruleId", rule_ref.get("id"))
+    if rule_ref.get("id", rule_id) != rule_id:
+        raise SarifImportError(f"{where}: ruleId and rule.id differ")
+    rule_id = _text(rule_id, f"{where}: ruleId")
+    message = _object_at(result, "message", where)
+    text = _text(message.get("text"), f"{where}: message.text", UNSAFE_TEXT)
+    locations = result.get("locations")
+    if not isinstance(locations, list) or not locations:
+        raise SarifImportError(f"{where}: no file location")
+    path, start_line, end_line = [_location(item, where, bases) for item in locations][0]
+    rule = rules.get(rule_id, {})
+    severity = _severity(result, rule, where)
+    tags = _tags(rule, where)
+    return {
+        "path": path, "start_line": start_line, "end_line": end_line, "severity": severity,
+        "rule_id": rule_id, "title": text, "message": text, "fix": None,
+        "cwe": _joined(tags, CODEQL_CWE, SEMGREP_CWE, lambda n: f"CWE-{int(n)}"),
+        "owasp": _joined(tags, None, SEMGREP_OWASP, str),
+        "confidence": None, "likelihood": None,
+        "fingerprint": _fingerprint(result.get("partialFingerprints"), where),
+    }
+
+
+def _location(location: Any, where: str, bases: Dict[str, str]) -> Tuple[str, int, int]:
+    physical = location.get("physicalLocation") if isinstance(location, dict) else None
+    if not isinstance(physical, dict):
+        raise SarifImportError(f"{where}: no file location")
+    artifact = _object_at(physical, "artifactLocation", where)
+    base = artifact.get("uriBaseId", SOURCE_ROOT)
+    if base not in bases:
+        raise SarifImportError(f"{where}: undeclared or unsupported uriBaseId")
+    uri = artifact.get("uri")
+    if not isinstance(uri, str):
+        raise SarifImportError(f"{where}: no file uri")
+    path = bases[base] + _relative_path(uri, where)
+    region = _object_at(physical, "region", where)
+    start = region.get("startLine")
+    end = region.get("endLine", start)
+    if type(start) is not int or type(end) is not int or start < 1 or end < start:
+        raise SarifImportError(f"{where}: invalid region lines")
+    return path, start, end
+
+
+def _relative_path(uri: str, where: str) -> str:
+    """A repository-relative path from a relative URI reference, percent-decoded exactly once."""
+    if not uri or SCHEME.match(uri) or uri.startswith("/") or "?" in uri or "#" in uri \
+            or BAD_PERCENT.search(uri):
+        raise SarifImportError(f"{where}: the uri is not a relative file path")
+    try:
+        path = unquote(uri, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise SarifImportError(f"{where}: the uri does not decode to UTF-8") from None
+    for form in (uri, path):
+        if "\\" in form or UNSAFE_NAME.search(form) or form.startswith("/") \
+                or any(part in {"", ".", ".."} for part in form.split("/")):
+            raise SarifImportError(f"{where}: the uri is not a contained relative file path")
+    return path
+
+
+def _severity(result: Dict[str, Any], rule: Dict[str, Any], where: str) -> str:
+    """The severity table, applied: security-severity, else result level, else rule level, else warning."""
+    properties = rule.get("properties", {})
+    if not isinstance(properties, dict):
+        raise SarifImportError(f"{where}: rule properties must be an object")
+    if "security-severity" in properties:
+        score = properties["security-severity"]
+        if isinstance(score, str) and SECURITY_SEVERITY_TEXT.match(score):
+            score = float(score)
+        if type(score) not in (int, float) or not 0.0 <= score <= 10.0:
+            raise SarifImportError(f"{where}: security-severity is not a number from 0.0 to 10.0")
+        return next(name for floor, name in SECURITY_SEVERITY if score >= floor)
+    level = result.get("level")
+    if "level" not in result:
+        configuration = rule.get("defaultConfiguration", {})
+        if not isinstance(configuration, dict):
+            raise SarifImportError(f"{where}: rule defaultConfiguration must be an object")
+        level = configuration.get("level", DEFAULT_LEVEL)
+    if level not in LEVEL_SEVERITY:
+        raise SarifImportError(f"{where}: unknown level")
+    return LEVEL_SEVERITY[level]
+
+
+def _tags(rule: Dict[str, Any], where: str) -> List[str]:
+    tags = rule.get("properties", {}).get("tags", [])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise SarifImportError(f"{where}: rule tags must be a list of strings")
+    return tags
+
+
+def _joined(tags: List[str], first: Optional[re.Pattern], second: re.Pattern, spell) -> Optional[str]:
+    """The tags that match, spelled the native way, once each, joined like the native `cwe` field."""
+    found = []
+    for tag in tags:
+        match = (first and first.match(tag)) or second.match(tag)
+        if match and spell(match.group(1)) not in found:
+            found.append(spell(match.group(1)))
+    return ", ".join(found) or None
+
+
+def _fingerprint(fingerprints: Any, where: str) -> Optional[str]:
+    """The partialFingerprints value; with several, the one under the first key in sorted order."""
+    if fingerprints is None or fingerprints == {}:
+        return None
+    if not isinstance(fingerprints, dict):
+        raise SarifImportError(f"{where}: partialFingerprints must be an object")
+    for key in fingerprints:
+        _text(fingerprints[key], f"{where}: partialFingerprints value")
+    return fingerprints[min(fingerprints)]
+
+
+def _object_at(parent: Dict[str, Any], key: str, where: str) -> Dict[str, Any]:
+    value = parent.get(key)
+    if not isinstance(value, dict):
+        raise SarifImportError(f"{where}: {key} must be an object")
+    return value
+
+
+def _text(value: Any, where: str, unsafe: re.Pattern = UNSAFE_NAME) -> str:
+    """A non-empty string with no control, terminal escape or bidirectional formatting character."""
+    if not isinstance(value, str) or not value.strip() or unsafe.search(value):
+        raise SarifImportError(f"{where}: missing, empty or contains control characters")
+    return value

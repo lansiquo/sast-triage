@@ -65,3 +65,99 @@ never reach the gate. By default it drops nothing: see [Severity floor](github-a
 
 The README's [Scope and limits](../README.md#scope-and-limits) say what triage can't see: rules match
 within one file, new is judged file by file, and size limits fail closed.
+
+## Imported SARIF reports
+
+`analyzers/sarif_import.py` reads a SARIF 2.1.0 report from another scanner, such as Semgrep
+(`semgrep --sarif`) or CodeQL, into the same findings the Semgrep scan produces, so they can be labelled,
+ranked and gated the same way. Nothing uses it yet: the command line, the GitHub Action and the GitHub App
+read no report until roadmap item F-3.4.
+
+A report is read whole or refused. Breaking any rule below makes it malformed, and a malformed report
+yields no findings, never part of a list.
+
+### What is read
+
+- A result is a finding when its `kind` is `fail` or missing. `pass`, `review`, `open`, `notApplicable`
+  and `informational` results are not findings; any other kind is malformed.
+- Suppressed results still count, so a `nosemgrep` comment in the scanned code never hides a finding.
+- Rule: `ruleId` (or `rule.id`; if both are given they must match), looked up by id in
+  `tool.driver.rules` and `tool.extensions[].rules`. An id listed twice is malformed.
+- Message: `message.text`, also used as the title.
+- Location: the first entry of `locations`, and every entry must be a valid file location (below).
+  Lines are `region.startLine` and `region.endLine`, or the start line when the end is missing. Both must
+  be whole numbers, at least 1, with the end not before the start.
+- CWE from the rule's tags: CodeQL's `external/cwe/cwe-079` and Semgrep's `CWE-79: ...` both become
+  `CWE-79`; several are joined as `CWE-79, CWE-116`. OWASP from Semgrep's `OWASP-A03:2021 - ...` tags.
+- `tool` is the run's `tool.driver.name`, and `fingerprint` is the result's `partialFingerprints` value
+  (with several, the one under the first key in sorted order), or none.
+- Fixes, confidence and likelihood are not imported, so a rule's precision never lowers a priority.
+- A run must have a `results` list; a missing one means the tool did not finish. A run whose `invocations`
+  report `executionSuccessful` other than `true`, or a `toolExecutionNotifications` entry with level
+  `error`, is a failed scan, and a failed scan is malformed. A run with an empty `results` list has no
+  findings.
+
+### File locations
+
+A location's `uri` must be a relative path inside the repository:
+
+- No scheme (`file:`, `https:`, or a Windows drive such as `C:`), no leading `/`, no `?` or `#`.
+- Percent-decoded exactly once, as UTF-8, so `%252e%252e` is a file named `%2e%2e`, not `..`. A `%` not
+  followed by two hex digits, or bytes that are not UTF-8, are malformed.
+- Before and after decoding: no `.` or `..` segment, no empty segment (`a//b`, a trailing `/`), no
+  backslash, and no control, terminal escape or bidirectional formatting character.
+- `uriBaseId` is missing or `%SRCROOT%`, the repository root whatever path the report declares for it, or
+  another name declared in the run's `originalUriBaseIds` with a relative `uri` ending in `/` that passes
+  the same checks and is based on nothing or on `%SRCROOT%`.
+
+The rule id, message, tool name and fingerprint may not hold control, terminal escape or bidirectional
+formatting characters either. Error messages name the run and result number and never repeat the report's
+text.
+
+### Severity
+
+One table, in `analyzers/sarif_import.py`, gives each imported result a severity; the
+[priorities](#priorities) above then apply as for any other finding.
+
+A rule's `security-severity` property decides first. CodeQL writes it as a string such as `"7.8"`; a JSON
+number works too. The thresholds are GitHub code scanning's:
+
+| `security-severity` | Severity |
+|---|---|
+| 9.0 to 10.0 | CRITICAL |
+| 7.0 to 8.9 | HIGH |
+| 4.0 to 6.9 | MEDIUM |
+| 0.0 to 3.9 | LOW |
+
+Anything else in `security-severity` (above 10, below 0, text that is not a number, `NaN`) is malformed.
+
+Without it, the result's `level` decides, or else the rule's `defaultConfiguration.level`, or else
+`warning`, SARIF's default. Semgrep's SARIF puts its rule severity there: ERROR is `error`, WARNING is
+`warning` and INFO is `note`, so an imported Semgrep finding gets the severity its own scan would give.
+
+| Level | Severity |
+|---|---|
+| `error` | HIGH |
+| `warning` | MEDIUM |
+| `note` | LOW |
+| `none` | LOW |
+
+Any other level, including `ERROR` in capitals or `null`, is malformed. So a Semgrep rule at level
+`error` and a CodeQL rule with `security-severity` 7.8 are both HIGH, and both are P1 in runtime code.
+
+### Limits
+
+Reading takes time in proportion to the report's size. Going over a limit makes the report malformed.
+
+| Limit | Value |
+|---|---|
+| Report size, in bytes | 16 MiB |
+| Nesting of objects and arrays | 64 |
+| Runs | 20 |
+| Results, in all runs together | 100,000 |
+| Rules, in all runs and tool components together | 10,000 |
+| Characters in any string or object key | 65,536 |
+| Digits in any integer | 15 |
+
+The report must be UTF-8 without a byte order mark, and valid JSON without `NaN`, `Infinity`, numbers out
+of range or an object that repeats a key.
