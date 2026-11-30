@@ -55,6 +55,26 @@ def scannable(path: str, excluded=EXCLUDED_DIRS) -> bool:
     return is_source_path(parts[-1]) and not MINIFIED.search(parts[-1]) and not any(p in excluded for p in parts[:-1])
 
 
+def unreadable_path(root: Path, path: str):
+    """Why the file at `path` under `root` is not read as code, or None.
+
+    Each part of the path is checked without following it: LINKED when one is a symbolic link, and the error's
+    text when one can't be checked (a link loop, a name too long, a folder that can't be searched), so such a
+    path never raises and is never read as an ordinary file. A missing part gives None: the file is gone.
+    """
+    file = root
+    for part in path.split('/'):
+        file = file / part
+        try:
+            if stat.S_ISLNK(os.lstat(file).st_mode):
+                return LINKED
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            return f'cannot be checked: {error.strerror}'
+    return None
+
+
 class DiffError(Exception):
     """git could not produce the diff against the base. `status` is git's exit status when it ran and failed."""
 
@@ -284,10 +304,12 @@ def source_files(root: Path):
                 path = Path(directory, name)
                 if not is_source_path(name) or MINIFIED.search(name):
                     continue
-                if path.is_symlink():
-                    skipped.add((printable(path.relative_to(root).as_posix()), LINKED))
+                relative = path.relative_to(root).as_posix()
+                reason = unreadable_path(root, relative)
+                if reason:
+                    skipped.add((printable(relative), reason))
                 elif path.is_file():
-                    found.append(path.relative_to(root).as_posix())
+                    found.append(relative)
         return sorted(found), sorted(skipped)
     # The -z lists are bytes, so every name is read exactly as git lists it (os.fsdecode, as os.walk reads it).
     def names(listing):
@@ -317,11 +339,11 @@ def source_files(root: Path):
             skipped.add((printable(folder) + '/' if folder else './', reason))
             continue
         file = root / path   # a tracked file may be gone, or replaced by a link or reached through one
-        linked = file.is_symlink() or file.resolve() != file
-        if file.is_dir() and not linked:   # git lists a submodule or nested repository, not its files
+        reason = unreadable_path(root, path)
+        if not reason and file.is_dir():   # git lists a submodule or nested repository, not its files
             skipped.add((printable(path) + '/', 'separate git repository'))
-        elif linked and (scannable(path) or file.is_dir()):
-            skipped.add((printable(path) + ('/' if file.is_dir() else ''), LINKED))
+        elif reason and (scannable(path) or os.path.isdir(file)):   # isdir is False, never an error, if unsure
+            skipped.add((printable(path) + ('/' if os.path.isdir(file) else ''), reason))
         elif scannable(path) and file.is_file():
             found.append(path)
     inside = None   # the last ignored folder listed: git lists what is in it after it, and it stands for them
@@ -532,11 +554,11 @@ def main(argv=None):
                   file=sys.stderr)
             return ERROR
         # A link's own text is not the code it leads to, so a changed source file that is a symbolic link,
-        # or is reached through one, stops the scan, as it stops the GitHub App's check.
-        linked = sorted(p for p in changed if (root / p).is_symlink() or (root / p).resolve() != root / p)
-        if linked:
-            print('error: changed source files are symbolic links or are reached through one, no result issued: '
-                  + log_safe(', '.join(linked)), file=sys.stderr)
+        # is reached through one or can't be checked, stops the scan, as a link stops the GitHub App's check.
+        unreadable = [f'{p} ({problem})' for p in sorted(changed) if (problem := unreadable_path(root, p))]
+        if unreadable:
+            print('error: changed source files are symbolic links, are reached through one or cannot be checked, '
+                  'no result issued: ' + log_safe(', '.join(unreadable)), file=sys.stderr)
             return ERROR
         files = sorted(changed)
         missing = [p for p in files if not (root / p).is_file()]

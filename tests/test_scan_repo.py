@@ -579,8 +579,8 @@ def test_base_exits_with_two_and_names_a_changed_source_file_that_is_a_symbolic_
             assert scan_repo.main([str(root), '--base', 'main', *output]) == 2
             captured = capsys.readouterr()
             assert captured.out == ''
-            assert ('changed source files are symbolic links or are reached through one, no result issued: '
-                    + name) in captured.err
+            assert ('changed source files are symbolic links, are reached through one or cannot be checked, '
+                    'no result issued: ' + name + ' (') in captured.err
     finally:
         searchable_again(root)
 
