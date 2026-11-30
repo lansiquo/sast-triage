@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "CodeQL",
+          "organization": "GitHub",
+          "semanticVersion": "2.19.0",
+          "rules": []
+        },
+        "extensions": [
+          {
+            "name": "codeql/javascript-queries",
+            "semanticVersion": "1.1.0",
+            "rules": [
+              {
+                "id": "js/reflected-xss",
+                "name": "js/reflected-xss",
+                "shortDescription": {"text": "Reflected cross-site scripting"},
+                "defaultConfiguration": {"enabled": true, "level": "error"},
+                "properties": {
+                  "tags": ["security", "external/cwe/cwe-079", "external/cwe/cwe-116"],
+                  "kind": "path-problem",
+                  "precision": "high",
+                  "problem.severity": "error",
+                  "security-severity": "7.8"
+                }
+              },
+              {
+                "id": "js/code-injection",
+                "name": "js/code-injection",
+                "shortDescription": {"text": "Code injection"},
+                "defaultConfiguration": {"enabled": true, "level": "error"},
+                "properties": {
+                  "tags": ["security", "external/cwe/cwe-094", "external/cwe/cwe-095"],
+                  "precision": "high",
+                  "security-severity": "9.3"
+                }
+              },
+              {
+                "id": "js/unused-local-variable",
+                "name": "js/unused-local-variable",
+                "shortDescription": {"text": "Unused variable, import, function or class"},
+                "defaultConfiguration": {"enabled": true, "level": "note"},
+                "properties": {"tags": ["maintainability"], "precision": "very-high"}
+              }
+            ]
+          }
+        ]
+      },
+      "originalUriBaseIds": {"%SRCROOT%": {"uri": "file:///home/runner/work/example/example/"}},
+      "artifacts": [{"location": {"uri": "src/server.js", "uriBaseId": "%SRCROOT%", "index": 0}}],
+      "results": [
+        {
+          "ruleId": "js/reflected-xss",
+          "rule": {"id": "js/reflected-xss", "index": 0, "toolComponent": {"index": 0}},
+          "message": {"text": "Cross-site scripting vulnerability due to a [user-provided value](1)."},
+          "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "src/server.js", "uriBaseId": "%SRCROOT%", "index": 0},
+            "region": {"startLine": 12, "startColumn": 12, "endColumn": 26}}}],
+          "partialFingerprints": {"primaryLocationLineHash": "0123456789abcdef:1",
+                                  "primaryLocationStartColumnFingerprint": "7"}
+        },
+        {
+          "ruleId": "js/code-injection",
+          "rule": {"id": "js/code-injection", "index": 1, "toolComponent": {"index": 0}},
+          "message": {"text": "This code execution depends on a [user-provided value](1)."},
+          "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "src/server.js", "uriBaseId": "%SRCROOT%", "index": 0},
+            "region": {"startLine": 20, "startColumn": 8, "endLine": 21, "endColumn": 30}}}],
+          "partialFingerprints": {"primaryLocationLineHash": "fedcba9876543210:1"}
+        },
+        {
+          "ruleId": "js/unused-local-variable",
+          "rule": {"id": "js/unused-local-variable", "index": 2, "toolComponent": {"index": 0}},
+          "message": {"text": "Unused variable tmp."},
+          "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "src/server.js", "uriBaseId": "%SRCROOT%", "index": 0},
+            "region": {"startLine": 30}}}],
+          "partialFingerprints": {"primaryLocationLineHash": "00ff00ff00ff00ff:1"}
+        },
+        {
+          "ruleId": "js/reflected-xss",
+          "kind": "pass",
+          "level": "none",
+          "message": {"text": "No reflected cross-site scripting found."}
+        }
+      ]
+    }
+  ]
+}
