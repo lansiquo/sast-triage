@@ -150,13 +150,15 @@ def test_install_step_runs_no_module_from_the_scanned_checkout(tmp_path):
     workspace, runner_temp, action_path = tmp_path / 'workspace', tmp_path / 'runner_temp', tmp_path / 'action'
     for directory in (workspace, runner_temp):
         directory.mkdir()
-    # Nothing to install, so the real lock check, venv and pip commands run without the network.
-    action_files(action_path, '')
+    # One wheel from a local folder, so the real lock check, venv and pip commands run without the network.
+    index = tmp_path / 'index'
+    index.mkdir()
+    action_files(action_path, f'alpha==1.0 --hash=sha256:{tiny_wheel(index, "alpha")}\n')
     markers = tmp_path / 'markers'
     plant_modules(workspace, markers, 'venv', 'pip', 'ensurepip', 'logging', 'shutil', 'sysconfig', 're')
 
     result = run_step('Install the scanner', workspace, runner_temp,
-                      GITHUB_ACTION_PATH=str(action_path), PIP_NO_INDEX='1')
+                      GITHUB_ACTION_PATH=str(action_path), PIP_NO_INDEX='1', PIP_FIND_LINKS=str(index))
 
     assert ran(markers) == [], f'the install step ran {ran(markers)} from the scanned checkout'
     assert result.returncode == 0, result.stderr
@@ -218,6 +220,7 @@ def tiny_wheel(directory, name, *requires):
     ('alpha==1.0 --hash=sha256:{alpha}\n', 'installed'),
     ('# made by hand\nalpha==1.0 ; python_version >= "3" \\\n    --hash=sha256:{wrong} \\\n'
      '    --hash=sha256:{alpha}\n    # via nothing\n', 'installed'),
+    ('alpha==1.0 ; (python_version >= "3" and sys_platform != "none") --hash=sha256:{alpha}\n', 'installed'),
     ('alpha==1.0 --hash=sha256:{wrong}\n', 'refused by pip'),
     ('needs-beta==1.0 --hash=sha256:{needs_beta}\n', 'refused by pip'),
     ('alpha==1.0\n', 'refused by check'),
@@ -238,10 +241,19 @@ def tiny_wheel(directory, name, *requires):
     ('alpha==1.0 --hash=md5:{md5}\n', 'refused by check'),
     ('alpha==1.0 --hash=sha256:{upper}\n', 'refused by check'),
     ('alpha==1.0 # comment \\\n--hash=sha256:{alpha}\n', 'refused by check'),
-], ids=['hashed', 'marker-comments-and-continuations', 'wrong-hash', 'dependency-not-in-lock', 'no-hash',
-        'unpinned-version', 'no-version', 'compatible-release', 'arbitrary-equality', 'wildcard-version',
+    ('', 'refused by check'),
+    ('# no requirements\n\n', 'refused by check'),
+    ('alpha==1.0\t--hash=sha256:{alpha}\n', 'refused by check'),
+    ('alpha==1.0 \\\n\t--hash=sha256:{alpha}\n', 'refused by check'),
+    ('alpha==1.0 ; beta>=1.0 --hash=sha256:{alpha}\n', 'refused by check'),
+    ('alpha==1.0 ; python_version >= "3" beta==1.0 --hash=sha256:{alpha}\n', 'refused by check'),
+    ('alpha==1.0 ; (python_version >= "3" --hash=sha256:{alpha}\n', 'refused by check'),
+], ids=['hashed', 'marker-comments-and-continuations', 'grouped-marker', 'wrong-hash', 'dependency-not-in-lock',
+        'no-hash', 'unpinned-version', 'no-version', 'compatible-release', 'arbitrary-equality', 'wildcard-version',
         'two-specifiers', 'url', 'path', 'editable', 'include', 'constraints', 'option-line', 'other-option',
-        'short-hash', 'other-algorithm', 'uppercase-hash', 'comment-ends-continuation'])
+        'short-hash', 'other-algorithm', 'uppercase-hash', 'comment-ends-continuation',
+        'empty-lock', 'comments-only-lock', 'tab-before-hash', 'tab-on-continuation',
+        'second-requirement-as-marker', 'second-requirement-after-marker', 'unbalanced-marker'])
 def test_install_step_installs_only_packages_the_lock_pins_by_version_and_hash(tmp_path, lock, outcome):
     workspace, runner_temp, action_path, index = (tmp_path / name for name in
                                                   ('workspace', 'runner_temp', 'action', 'index'))
