@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from pathlib import PurePosixPath
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 # "@@ -12,4 +12,6 @@ optional context": the old file's hunk covers 4 lines from
 # line 12, the new file's 6 lines from line 12. An omitted count means 1.
@@ -203,13 +203,14 @@ def baseline_counts(base_findings: List[Dict[str, Any]],
     """Count the findings in the base version of each file, keyed by the file's path in the head.
 
     `head_path` maps a base path to the head path of the same file (for renames). A
-    finding is identified by its rule, the fingerprint of the lines it covers and its
-    first line, so triage() recognises it in the head on the line the diff moved it to.
+    finding is identified by its tool (imported reports; None for sast-triage's own scan), its
+    rule, the fingerprint of the lines it covers and its first line, so triage() recognises it
+    in the head on the line the diff moved it to.
     """
     counts: Dict[str, Counter] = {}
     for f in base_findings:
         path = (head_path or {}).get(f["path"], f["path"])
-        counts.setdefault(path, Counter())[(f["rule_id"], f.get("fingerprint"), f["start_line"])] += 1
+        counts.setdefault(path, Counter())[(f.get("tool"), f["rule_id"], f.get("fingerprint"), f["start_line"])] += 1
     return counts
 
 
@@ -260,7 +261,7 @@ def triage(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[int]]
             reason = None
         else:
             base_line = lines.base_line(f["start_line"]) if isinstance(lines, ChangedLines) else None
-            key = (f["rule_id"], f.get("fingerprint"), base_line)
+            key = (f.get("tool"), f["rule_id"], f.get("fingerprint"), base_line)
             counts = remaining.get(f["path"])
             if counts is not None and f.get("fingerprint") and base_line is not None and counts[key] > 0:
                 counts[key] -= 1
@@ -274,6 +275,35 @@ def triage(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[int]]
     # P1 first, new before pre-existing, then by file and line.
     ranked.sort(key=lambda f: (PRIORITY_ORDER[f["priority"]], not f["new"], f["path"], f["start_line"]))
     return ranked
+
+
+def label(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[int]]],
+          previous: Optional[Dict[str, str]] = None,
+          scan_base: Optional[Callable[[List[str]], Optional[List[Dict[str, Any]]]]] = None
+          ) -> Tuple[List[Dict[str, Any]], bool]:
+    """Triage findings against their base versions: the one labelling path of the CLI, the App and imports.
+
+    Without `scan_base` there is no base to compare with, and only `changed` decides (triage()).
+    Otherwise `previous` maps a changed file to its path in the base (a file the change added has
+    none), and `scan_base` is called once, with the sorted base paths of the files whose base
+    version decides a label (needs_base()). It returns the findings of those base versions, each
+    with a fingerprint of the lines it covers, or None when they could not be read or scanned:
+    then every finding on unchanged lines counts as new. A base file it leaves out has no findings.
+    Returns the triaged findings, and False when `scan_base` returned None.
+    """
+    if scan_base is None:
+        return triage(findings, changed), True
+    wanted: Dict[str, List[str]] = {}   # base path -> the head paths that came from it
+    for path in needs_base(findings, changed):
+        old = (previous or {}).get(path)
+        if isinstance(old, str):
+            wanted.setdefault(old, []).append(path)
+    found = scan_base(sorted(wanted))
+    if found is None:
+        return triage(findings, changed, {}), False
+    counts = baseline_counts(found)
+    baseline = {path: Counter(counts.get(old, Counter())) for old, paths in wanted.items() for path in paths}
+    return triage(findings, changed, baseline), True
 
 
 def most_severe_per_flaw(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

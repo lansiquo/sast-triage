@@ -134,8 +134,8 @@ Done when: two scanners' SARIF (for example Semgrep and CodeQL) pass through one
 |---|---|---|---|---|---|
 | F-3.1 | Parse SARIF into the shared finding model | M | planned | Needs owner | Semgrep and CodeQL fixtures load into F-1.1 fields; malformed input yields no findings. |
 | F-3.2 | Define explicit severity mappings for imported results | M | planned | Needs owner | Equivalent high-severity Semgrep and CodeQL fixtures rank identically; unknown severities fail. |
-| F-3.3 | Carry diff-aware labels through imported findings | M | planned | Needs owner | A finding absent from the base stays new despite a matching `partialFingerprint`. |
-| F-3.4 | Triage supplied Semgrep and CodeQL reports from the CLI | M | planned | Needs owner | Import exits 1 for a new P1, 0 for a complete clean report, 2 for invalid input. |
+| F-3.3 | Carry diff-aware labels through imported findings | M | done | Needs owner | A finding absent from the base stays new despite a matching `partialFingerprint`. |
+| F-3.4 | Triage supplied Semgrep and CodeQL reports from the CLI | M | done | Needs owner | Import exits 1 for a new P1, 0 for a complete clean report, 2 for invalid input. |
 | F-3.5 | Decide the finding datastore path before Phase 2 | S | planned | Needs owner | A decision record names one datastore path and defines stable finding identity. |
 
 ## Step 4: Persistence and finding lifecycle

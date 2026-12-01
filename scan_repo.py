@@ -20,14 +20,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 from pathlib import Path
 
 from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, add_fingerprints,
                                       ascii_name, is_utf8_name, run_semgrep, summarize_findings,
                                       to_github_annotations)
-from analyzers.triage import (NOT_IN_BASE, ChangedLines, added_lines, baseline_counts, gate, is_source_path,
-                              is_test_path, needs_base, triage)
+from analyzers.sarif_import import MAX_BYTES as SARIF_MAX_BYTES, SarifImportError, load_report
+from analyzers.triage import NOT_IN_BASE, ChangedLines, added_lines, gate, is_source_path, is_test_path, label
 from trusted_rules import OFFLINE_RULESET
 
 # Dependencies, build output and VCS metadata. The runner never scans the
@@ -49,10 +48,11 @@ RULE_COUNT = len(re.findall(r'^  - id: ', OFFLINE_RULESET, re.M))
 PASS, FAIL, ERROR = 0, 1, 2
 
 
-def scannable(path: str, excluded=EXCLUDED_DIRS) -> bool:
-    """A supported source file outside the excluded folders, and not minified."""
+def scannable(path: str, excluded=EXCLUDED_DIRS, any_type=False) -> bool:
+    """A supported source file (any file with any_type=True) outside the excluded folders, and not minified."""
     parts = path.split('/')
-    return is_source_path(parts[-1]) and not MINIFIED.search(parts[-1]) and not any(p in excluded for p in parts[:-1])
+    return ((any_type or is_source_path(parts[-1])) and not MINIFIED.search(parts[-1])
+            and not any(p in excluded for p in parts[:-1]))
 
 
 class Unchecked(Exception):
@@ -168,8 +168,10 @@ def git_quoted(name: str) -> str:
                         lambda m: '\\' + GIT_ESCAPES.get(m[0], f'{ord(m[0]):03o}'), name) + '"'
 
 
-def changes_since(root: Path, base: str):
+def changes_since(root: Path, base: str, wanted=None):
     """Map each source file changed since `base` (and not deleted) to the lines it added or changed.
+
+    With `wanted` (the files an imported report has findings in), only those files, whatever their type.
 
     Uses the merge base of `base` and HEAD, the way a pull request is compared,
     and the same rules as the pull request path: a rename with no edits changed
@@ -232,10 +234,10 @@ def changes_since(root: Path, base: str):
         else:
             old, path = None, fields[i + 1]
             i += 2
-        if status.startswith('D'):
+        if status.startswith('D') or (wanted is not None and path not in wanted):
             continue
-        if not scannable(path, CHANGED_EXCLUDED_DIRS):
-            if is_source_path(path.split('/')[-1]):
+        if not scannable(path, CHANGED_EXCLUDED_DIRS, wanted is not None):
+            if wanted is not None or is_source_path(path.split('/')[-1]):
                 skipped.append(path)
             continue
         if not status.startswith('A'):
@@ -262,51 +264,65 @@ def changes_since(root: Path, base: str):
     return changed, previous, sorted(skipped)
 
 
-def base_findings(root: Path, base: str, previous: dict, config: str, timeout: int):
-    """Scan the base version of each file in `previous` and count its findings, keyed by the head path.
+def stage_base(root: Path, base: str, olds, staging: Path):
+    """Write the base version of each file in `olds` (base paths) into `staging`; return the ones written.
 
-    The base version is the file at the merge base of `base` and HEAD, read from
-    git and scanned in a temporary folder. A file that is missing there, too large
-    or unsafe to place is left out, so its findings count as new. Returns None when
-    the base versions cannot be scanned at all.
+    The base version is the file at the merge base of `base` and HEAD, read from git. A file that is
+    missing there, too large or unsafe to place is left out, so its findings count as new.
     """
-    if not previous:
-        return {}
+    if not olds:
+        return set()
     merge_base = git(root, 'merge-base', base, 'HEAD').strip()
-    baseline = {}
+    staged = set()
+    for old in sorted(olds):
+        try:
+            target = checked((staging / old).resolve)
+        except Unchecked:
+            continue
+        if not target.is_relative_to(staging) or target == staging:
+            continue
+        try:
+            content = git(root, 'show', f'{merge_base}:./{old}', binary=True)
+        except DiffError:
+            continue
+        if len(content) > MAX_FILE_BYTES:
+            continue
+        try:
+            checked(target.parent.mkdir, 0o777, True, True)
+            checked(target.write_bytes, content)
+        except Unchecked:
+            continue
+        staged.add(old)
+    return staged
+
+
+def base_findings(root: Path, base: str, olds, config: str, timeout: int):
+    """Scan the base version (stage_base()) of each source file in `olds` and return its findings, fingerprinted.
+
+    Returns None when the base versions cannot be scanned at all. analyzers.triage.label() calls it.
+    """
     with tempfile.TemporaryDirectory(prefix='prsec_scan_base_') as temporary:
         staging = Path(temporary).resolve()
-        staged = {}   # base path -> the head paths that came from it
-        for path, old in sorted(previous.items()):
-            try:
-                target = checked((staging / old).resolve)
-            except Unchecked:
-                continue
-            if not is_source_path(old) or not target.is_relative_to(staging) or target == staging:
-                continue
-            try:
-                content = git(root, 'show', f'{merge_base}:./{old}', binary=True)
-            except DiffError:
-                continue
-            if len(content) > MAX_FILE_BYTES:
-                continue
-            try:
-                checked(target.parent.mkdir, 0o777, True, True)
-                checked(target.write_bytes, content)
-            except Unchecked:
-                continue
-            staged.setdefault(old, []).append(path)
-        if staged:
-            try:
-                found = add_fingerprints(run_semgrep(sorted(staged), str(staging), config=config, timeout_s=timeout),
-                                         str(staging))
-            except (SemgrepInvocationError, ValueError, RuntimeError, OSError):
-                return None
-            counts = baseline_counts(found)
-            for old, paths in staged.items():
-                for path in paths:
-                    baseline[path] = Counter(counts.get(old, Counter()))
-    return baseline
+        staged = stage_base(root, base, [old for old in olds if is_source_path(old)], staging)
+        if not staged:
+            return []
+        try:
+            return add_fingerprints(run_semgrep(sorted(staged), str(staging), config=config, timeout_s=timeout),
+                                    str(staging))
+        except (SemgrepInvocationError, ValueError, RuntimeError, OSError):
+            return None
+
+
+def imported_base(root: Path, base: str, olds, reported):
+    """The base report's findings in the base version (stage_base()) of `olds`, fingerprinted from that version.
+
+    The fingerprint is always sast-triage's own, of the lines each finding covers: a report's
+    partialFingerprints never decide whether a finding was in the base.
+    """
+    with tempfile.TemporaryDirectory(prefix='prsec_import_base_') as temporary:
+        staging = Path(temporary).resolve()
+        staged = stage_base(root, base, olds, staging)
+        return add_fingerprints([f for f in reported if f['path'] in staged], str(staging))
 
 
 def environment(folder: Path):
@@ -598,7 +614,8 @@ def skipped_note(skipped):
     return f'\n\nSkipped changed files (dependency or tool folders, or minified): {shown}{more}.'
 
 
-def main(argv=None):
+def arguments(argv):
+    """The parsed command line, with `root` (the resolved project folder) added. Usage errors exit 2."""
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('directory', type=Path, help='project to scan')
     parser.add_argument('--json', action='store_true', help='print the triaged findings as JSON instead of the report')
@@ -613,29 +630,42 @@ def main(argv=None):
     parser.add_argument('--github-annotations', action='store_true',
                         help='after the report, also print one GitHub Actions workflow command per finding '
                              '(at most 200), which GitHub shows as annotations; not with --json')
+    parser.add_argument('--import-sarif', type=Path, action='append', metavar='FILE',
+                        help='triage this SARIF 2.1.0 report (Semgrep, CodeQL) of DIRECTORY instead of scanning it; '
+                             'repeat for several reports')
+    parser.add_argument('--base-sarif', type=Path, action='append', metavar='FILE',
+                        help='with --import-sarif and --base: a report of the base version; repeat for several')
     args = parser.parse_args(argv)
     if args.github_annotations and args.json:
         parser.error('--github-annotations cannot be used with --json: the commands would not be JSON')
     try:
         if not is_mode(args.directory, stat.S_ISDIR):
             parser.error(f'not a directory: {args.directory}')
-        root = checked(args.directory.resolve)
+        args.root = checked(args.directory.resolve)
     except Unchecked as error:
         parser.error(f'{args.directory}: {error.reason}')
     if args.base == '':   # every check below reads an empty ref as "no --base", which would run a full scan
         parser.error('--base needs a git ref; leave out --base for a full scan')
-    previous, skipped, left_out = {}, [], []
-    if args.base:
-        try:
-            changed, previous, skipped = changes_since(root, args.base)
-        except DiffError as error:
-            print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
-                  file=sys.stderr)
-            return ERROR
+    if args.base_sarif and not (args.import_sarif and args.base):
+        parser.error('--base-sarif needs --import-sarif and --base')
+    if args.import_sarif and args.base and not args.base_sarif:
+        parser.error('--import-sarif with --base needs --base-sarif, the report of the base version')
+    return args
+
+
+def unusable_files(root: Path, files, changed=True, reported=False):
+    """The error that stops a scan of `files` (paths under `root`), or None.
+
+    changed=True also refuses a file that is missing, is a symbolic link, is reached through one or
+    can't be checked. Any file over the 1 MiB per-file limit is refused. reported=True words the errors
+    for the files an imported report names.
+    """
+    sources, files_named = ('files the reports name',) * 2 if reported else ('changed source files', 'changed files')
+    if changed:
         # A link's own text is not the code it leads to, so a changed source file that is a symbolic link,
         # is reached through one or can't be checked, stops the scan, as a link stops the GitHub App's check.
         unreadable, missing = [], []
-        for p in sorted(changed):
+        for p in sorted(files):
             problem = unreadable_path(root, p)
             try:
                 if not problem and not is_mode(root / p, stat.S_ISREG):
@@ -645,14 +675,41 @@ def main(argv=None):
             if problem:
                 unreadable.append(f'{p} ({problem})')
         if unreadable:
-            print('error: changed source files are symbolic links, are reached through one or cannot be checked, '
-                  'no result issued: ' + log_safe(', '.join(unreadable)), file=sys.stderr)
+            return (f'error: {sources} are symbolic links, are reached through one or cannot be checked, '
+                    'no result issued: ' + log_safe(', '.join(unreadable)))
+        if missing:
+            return f'error: {files_named} are missing from the working tree, no result issued: ' + log_safe(
+                ', '.join(missing))
+    # Semgrep lists a file with such a name as scanned without matching a rule against it.
+    not_utf8 = [ascii_name(name) for name in files if not is_utf8_name(name)]
+    if not_utf8:
+        return 'error: file names that are not valid UTF-8 cannot be scanned, no result issued: ' + ', '.join(not_utf8)
+    too_large = []
+    for name in files:
+        try:
+            if checked(os.stat, root / name).st_size > MAX_FILE_BYTES:
+                too_large.append(name)
+        except Unchecked as error:   # the file changed after it was checked
+            return f'error: source file {log_safe(name)} {error.reason}, no result issued.'
+    if too_large:
+        return 'error: over the 1 MiB per-file scan limit, no result issued: ' + log_safe(', '.join(too_large))
+    return None
+
+
+def scanned(args):
+    """Scan the project with the service-owned rules and triage the findings.
+
+    Returns the result for write_outputs() and print_report(), or ERROR.
+    """
+    root, previous, skipped, left_out = args.root, {}, [], []
+    if args.base:
+        try:
+            changed, previous, skipped = changes_since(root, args.base)
+        except DiffError as error:
+            print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
+                  file=sys.stderr)
             return ERROR
         files = sorted(changed)
-        if missing:
-            print('error: changed files are missing from the working tree, no result issued: '
-                  + log_safe(', '.join(missing)), file=sys.stderr)
-            return ERROR
     else:
         try:
             files, left_out = source_files(root)
@@ -661,27 +718,11 @@ def main(argv=None):
                   file=sys.stderr)
             return ERROR
         changed = dict.fromkeys(files)   # no diff: every file's changes are unknown, so every finding is new
-    # Semgrep lists a file with such a name as scanned without matching a rule against it.
-    not_utf8 = [ascii_name(name) for name in files if not is_utf8_name(name)]
-    if not_utf8:
-        print('error: file names that are not valid UTF-8 cannot be scanned, no result issued: ' + ', '.join(not_utf8),
-              file=sys.stderr)
+    problem = unusable_files(root, files, changed=bool(args.base))
+    if problem:
+        print(problem, file=sys.stderr)
         return ERROR
-    too_large = []
-    for name in files:
-        try:
-            if checked(os.stat, root / name).st_size > MAX_FILE_BYTES:
-                too_large.append(name)
-        except Unchecked as error:   # the file changed after it was checked
-            print(f'error: source file {log_safe(name)} {error.reason}, no result issued.', file=sys.stderr)
-            return ERROR
-    if too_large:
-        print('error: over the 1 MiB per-file scan limit, no result issued: ' + log_safe(', '.join(too_large)),
-              file=sys.stderr)
-        return ERROR
-
     findings = []
-    baseline = None   # full scan: there is no base version, and every finding is new anyway
     if files:
         with tempfile.TemporaryDirectory(prefix='prsec_scan_repo_') as temporary:
             config = Path(temporary) / 'rules.yaml'
@@ -693,25 +734,107 @@ def main(argv=None):
                 print(f'error: scan incomplete, no result issued.\n{log_safe(str(error), lines=True)}',
                       file=sys.stderr)
                 return ERROR
-            if args.base:
-                # Only files with a finding on untouched lines need their base version.
-                try:
-                    baseline = base_findings(root, args.base, {p: previous[p] for p in needs_base(findings, changed)
-                                                               if p in previous}, str(config), args.timeout)
-                except DiffError as error:
-                    print(f'error: cannot read the base versions from {args.base}, no result issued.\n'
-                          f'{log_safe(str(error), lines=True)}', file=sys.stderr)
-                    return ERROR
-                if baseline is None:
-                    print('warning: the base versions of the changed files could not be scanned, '
-                          'so every finding counts as new.', file=sys.stderr)
-                    baseline = {}
-    findings = triage(findings, changed, baseline)
-    conclusion = gate(findings) if files else 'neutral'
 
-    # The two files are one result: the SARIF file is staged first and renamed into place only once the
-    # Markdown file is written. If that rename fails, the Markdown file is removed if this scan created it, or
-    # gets back the bytes it held, so a destination that can't be written leaves the other one as it was.
+            def scan_base(olds):
+                return base_findings(root, args.base, olds, str(config), args.timeout)
+
+            # Only files with a finding on untouched lines need their base version.
+            findings = labelled(args, findings, changed, previous, scan_base if args.base else None)
+            if findings is None:
+                return ERROR
+    return {'findings': findings, 'files': files, 'skipped': skipped, 'left_out': left_out,
+            'conclusion': gate(findings) if files else 'neutral'}
+
+
+def labelled(args, findings, changed, previous, scan_base):
+    """analyzers.triage.label(), the labelling path the GitHub App shares, or None when git can't read the base."""
+    try:
+        findings, base_scanned = label(findings, changed, previous, scan_base)
+    except DiffError as error:
+        print(f'error: cannot read the base versions from {args.base}, no result issued.\n'
+              f'{log_safe(str(error), lines=True)}', file=sys.stderr)
+        return None
+    if not base_scanned:
+        print('warning: the base versions of the changed files could not be scanned, '
+              'so every finding counts as new.', file=sys.stderr)
+    return findings
+
+
+def read_report(path: Path):
+    """load_report() of one report file named on the command line: a regular file of at most 16 MiB."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+        with open(descriptor, 'rb') as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise SarifImportError('not a regular file')
+            data = handle.read(SARIF_MAX_BYTES + 1)
+    except OSError as error:
+        raise SarifImportError(f'cannot be read: {error.strerror or type(error).__name__}') from None
+    return load_report(data)
+
+
+def imported(args):
+    """Triage the findings of the --import-sarif reports, against the --base-sarif reports with --base.
+
+    Same labels, priorities and gate as a scan. With --base, only findings in files changed since the base
+    are triaged, as a scan only scans those. Returns the result for write_outputs() and print_report(), with
+    `not_changed`, the number of findings left out, or ERROR. Every report is read whole first: one bad report
+    issues no result.
+    """
+    reports, repositories = {}, set()
+    for flag, paths in (('head', args.import_sarif), ('base', args.base_sarif or [])):
+        reports[flag] = []
+        for path in paths:
+            try:
+                found, repository = read_report(path)
+            except SarifImportError as error:
+                print(f'error: cannot import {log_safe(str(path))}, no result issued: {error}', file=sys.stderr)
+                return ERROR
+            reports[flag] += found
+            repositories.update([repository] if repository else [])
+    if len(repositories) > 1:
+        print('error: the reports name different repositories (versionControlProvenance), no result issued.',
+              file=sys.stderr)
+        return ERROR
+    head, root, previous, skipped = reports['head'], args.root, {}, []
+    if args.base:
+        try:
+            changed, previous, skipped = changes_since(root, args.base, {f['path'] for f in head})
+        except DiffError as error:
+            print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
+                  file=sys.stderr)
+            return ERROR
+    else:
+        changed = {f['path']: None for f in head}   # no diff: every finding is new
+    findings = [f for f in head if f['path'] in changed]
+    not_changed = len(head) - len(findings)   # with --base: in files not changed since the base, or skipped
+    files = sorted({f['path'] for f in findings})
+    # The report's paths are read in the project: each must be a regular file there, as a scanned file must be.
+    problem = unusable_files(root, files, reported=True)
+    if problem:
+        print(problem, file=sys.stderr)
+        return ERROR
+
+    def scan_base(olds):
+        return imported_base(root, args.base, olds, reports['base'])
+
+    # sast-triage's own fingerprint replaces each partialFingerprints value: only the covered lines' text matches.
+    findings = labelled(args, add_fingerprints(findings, str(root)), changed, previous,
+                        scan_base if args.base else None)
+    if findings is None:
+        return ERROR
+    return {'findings': findings, 'files': files, 'skipped': skipped, 'left_out': [], 'not_changed': not_changed,
+            'conclusion': gate(findings)}
+
+
+def write_outputs(args, result):
+    """Write the --sarif and --markdown files, as one result. Returns ERROR when they can't be written, else None.
+
+    The SARIF file is staged first and renamed into place only once the Markdown file is written. If that rename
+    fails, the Markdown file is removed if this scan created it, or gets back the bytes it held, so a destination
+    that can't be written leaves the other one as it was.
+    """
+    findings, skipped, left_out = result['findings'], result['skipped'], result['left_out']
     staged, created, old_summary = None, False, None
     try:
         if args.sarif:
@@ -757,40 +880,73 @@ def main(argv=None):
     finally:
         if staged:
             staged.unlink(missing_ok=True)
-    scan = f'changes since {args.base}' if args.base else 'full: every finding counts as new'
+    return None
+
+
+def print_report(args, result):
+    """The console report, or the JSON document with --json."""
+    findings, files, skipped, left_out = result['findings'], result['files'], result['skipped'], result['left_out']
+    reports = [str(path) for path in args.import_sarif or []]
+    if args.import_sarif:
+        scan = f'imported reports, changes since {args.base}' if args.base else \
+            'imported reports, full: every finding counts as new'
+    else:
+        scan = f'changes since {args.base}' if args.base else 'full: every finding counts as new'
     if args.json:
-        left_out_json = {} if args.base else {'skipped_paths': [{'path': p, 'reason': r} for p, r in left_out]}
+        extra = {} if args.base else {'skipped_paths': [{'path': p, 'reason': r} for p, r in left_out]}
+        if args.import_sarif:
+            extra = {'reports': reports, 'base_reports': [str(path) for path in args.base_sarif or []],
+                     'findings_left_out': result['not_changed']}
         print(log_safe(json.dumps({'directory': str(args.directory), 'scan': scan, 'base': args.base,
-                                   'files_scanned': len(files), 'files': files, 'rules': RULE_COUNT,
-                                   'skipped_changed_files': skipped, **left_out_json, 'conclusion': conclusion,
+                                   'files_scanned': len(files), 'files': files,
+                                   'rules': None if args.import_sarif else RULE_COUNT,
+                                   'skipped_changed_files': skipped, **extra, 'conclusion': result['conclusion'],
                                    'counts': summarize_findings(findings)[0], 'findings': findings}, indent=2),
                        json_text=True))
-    else:
+        return
+    if args.import_sarif:
+        print(log_safe(f'sast-triage import of {len(reports)} SARIF report{"s" * (len(reports) > 1)} for '
+                       f'{args.directory}, {scan}: {", ".join(reports)}'))
         if args.base:
-            print(f'sast-triage scan of {args.directory}, changes since {args.base}')
-            print('A finding is new when it covers a line changed since the base, or was not in the file before; '
-                  'only a new P1 fails.')
-            print(f'{len(files)} changed Python, JavaScript and TypeScript files, {RULE_COUNT} service-owned rules.')
-            title = f'Changes since {args.base} ({len(files)} files)'
-        else:
-            print(f'sast-triage full scan of {args.directory}')
-            print('Full scan: every finding counts as new (there is no diff).')
-            print(f'{len(files)} Python, JavaScript and TypeScript files, {RULE_COUNT} service-owned rules.')
-            title = f'Full scan ({len(files)} files)'
+            print('A finding is new when it covers a line changed since the base, or the base report does not have '
+                  'it on the same lines; only a new P1 fails.')
+            print(f'{len(files)} changed files with findings; {result["not_changed"]} findings in files not changed '
+                  'since the base, or skipped, are left out.')
+        title = f'Imported reports, changes since {args.base}' if args.base else 'Imported reports, full'
+    elif args.base:
+        print(f'sast-triage scan of {args.directory}, changes since {args.base}')
+        print('A finding is new when it covers a line changed since the base, or was not in the file before; '
+              'only a new P1 fails.')
+        print(f'{len(files)} changed Python, JavaScript and TypeScript files, {RULE_COUNT} service-owned rules.')
+        title = f'Changes since {args.base} ({len(files)} files)'
+    else:
+        print(f'sast-triage full scan of {args.directory}')
+        print('Full scan: every finding counts as new (there is no diff).')
+        print(f'{len(files)} Python, JavaScript and TypeScript files, {RULE_COUNT} service-owned rules.')
+        title = f'Full scan ({len(files)} files)'
+    if not args.import_sarif:
         print(f'Skipped: {", ".join(CHANGED_EXCLUDED_DIRS if args.base else EXCLUDED_DIRS)} folders and minified '
               '*.min.js files.')
-        if skipped:
-            print(log_safe(f'Skipped changed files: {", ".join(skipped)}'))
-        if left_out:
-            print(log_safe(f'Skipped: {skipped_paths(left_out)}.'))
-        if files:
-            print_summary(title, findings, conclusion, args.base)
-        else:
-            print('\nNo supported Python, JavaScript or TypeScript files to scan.')
-        if args.github_annotations:
-            for command in workflow_commands(findings, args.directory):
-                print(command)
-    return FAIL if conclusion == 'failure' else PASS
+    if skipped:
+        print(log_safe(f'Skipped changed files: {", ".join(skipped)}'))
+    if left_out:
+        print(log_safe(f'Skipped: {skipped_paths(left_out)}.'))
+    if files or args.import_sarif:
+        print_summary(title, findings, result['conclusion'], args.base)
+    else:
+        print('\nNo supported Python, JavaScript or TypeScript files to scan.')
+    if args.github_annotations:
+        for command in workflow_commands(findings, args.directory):
+            print(command)
+
+
+def main(argv=None):
+    args = arguments(argv)
+    result = imported(args) if args.import_sarif else scanned(args)
+    if result == ERROR or write_outputs(args, result) == ERROR:
+        return ERROR
+    print_report(args, result)
+    return FAIL if result['conclusion'] == 'failure' else PASS
 
 
 if __name__ == '__main__':
