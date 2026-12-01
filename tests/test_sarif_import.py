@@ -4,6 +4,7 @@ import json
 import re
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -236,22 +237,49 @@ def test_one_bad_result_after_good_ones_yields_no_findings():
         load(document)
 
 
-# Traversal in every encoding, absolute and Windows paths, schemes, controls and terminal escapes.
-URI_REFUSED = [
-    "../x.js", "a/../../x.js", "a/..", "..", ".", "./x.js", "a/./x.js", "a//x.js", "a/", "",
-    "%2e%2e/x.js", "%2E%2E/x.js", ".%2e/x.js", "a%2f..%2f..%2fx.js", "a%2F%2E%2E%2Fx.js", "%2e%2e%5cx.js",
-    "%c0%ae%c0%ae/x.js", "%e0%80%ae%e0%80%ae/x.js", "%ff.js", "%zz.js", "x%2", "%2fetc/passwd",
-    "/etc/passwd", "//host/share/x.js", "file:///etc/passwd", "file:x.js", "https://example.com/x.js",
-    "C:/x.js", "C:\\x.js", "c:x.js", "\\\\server\\share\\x.js", "a\\x.js", "..\\x.js", "a%5cx.js",
-    "x.js\x00", "x.js%00", "x\x1b[31m.js", "x%1b[31m.js", "x%7f.js", "x%c2%9b.js", "x\u202e.js", "x%e2%80%ae.js",
-    "x\n.js", "x%0a.js", "x.js?raw=1", "x.js#L1",
+# Malformed percent escapes and bytes that are not UTF-8: refused before any path check.
+URI_UNDECODABLE = ["%c0%ae%c0%ae/x.js", "%e0%80%ae%e0%80%ae/x.js", "%ff.js", "%zz.js", "x%2", "x%"]
+
+# Every path that is not contained, by the rule that refuses it. Each is refused as written, percent-
+# encoded once (whether only the separators or every character is encoded) and encoded twice.
+PATH_REFUSED = [
+    # `..` and `.` segments, and names Windows trims into them.
+    "../x.js", "a/../../x.js", "a/..", "..", ".", "./x.js", "a/./x.js", "a/.. /x.js", "a/x.", "a/x.js ",
+    # Empty segments: leading slash (absolute, UNC), trailing slash, doubled slash, empty path.
+    "/etc/passwd", "//host/share/x.js", "///x.js", "a//x.js", "a/", "",
+    # Schemes, drive letters, drive-relative paths and streams: any colon.
+    "file:///etc/passwd", "file:x.js", "https://example.com/x.js", "C:/x.js", "C:x.js", "c:x.js", "C:",
+    "a/C:x.js", "a/../C:/x.js", "x.js::$DATA",
+    # Backslashes: Windows separators, rooted paths and UNC.
+    "\\x.js", "\\\\server\\share\\x.js", "\\\\?\\C:\\x.js", "C:\\x.js", "a\\x.js", "..\\x.js",
+    # NUL, controls, terminal escapes and bidirectional formatting.
+    "x.js\x00", "x\x1b[31m.js", "x\x7f.js", "x\x9b.js", "x\u202e.js", "x\n.js", "x\t.js",
+    # Queries and fragments.
+    "x.js?raw=1", "x.js#L1",
 ]
 
 
+def encoded_once(path):
+    """The path percent-encoded once, two ways: special characters only, and every character."""
+    return [quote(path, safe=""), "".join(f"%{byte:02X}" for byte in path.encode())]
+
+
+URI_REFUSED = URI_UNDECODABLE + [
+    form for path in PATH_REFUSED for once in encoded_once(path) for form in (path, once, quote(once, safe=""))]
+
+
 @pytest.mark.parametrize("uri", URI_REFUSED)
-def test_uris_outside_the_repository_are_refused(uri):
+def test_uris_outside_the_repository_are_refused_raw_and_encoded(uri):
     with pytest.raises(SarifImportError):
         load(semgrep_with(with_uri(uri)))
+
+
+@pytest.mark.parametrize("path", PATH_REFUSED)
+def test_paths_are_checked_after_decoding(path):
+    # The same check refuses a declared uri base, which then prefixes every path.
+    for once in encoded_once(path):
+        with pytest.raises(SarifImportError):
+            load(semgrep_with(lambda d: (declared_bases({"WEB": {"uri": once + "/"}})(d), with_uri("x.js", "WEB")(d))))
 
 
 URI_ACCEPTED = [
@@ -259,8 +287,11 @@ URI_ACCEPTED = [
     ("src/server.js", "src/server.js", None),                     # no uriBaseId: relative to the repository
     ("my%20dir/app.py", "my dir/app.py", "%SRCROOT%"),
     ("caf%C3%A9.py", "caf\u00e9.py", "%SRCROOT%"),
-    ("%252e%252e/x.js", "%2e%2e/x.js", "%SRCROOT%"),              # decoded exactly once: a literal name
+    ("src%2Fserver.js", "src/server.js", "%SRCROOT%"),             # an encoded slash is a slash
+    ("%73%72%63/server.js", "src/server.js", "%SRCROOT%"),         # every character encoded
+    ("100%25.js", "100%.js", "%SRCROOT%"),                         # a literal % that cannot decode again
     ("..x/y..js", "..x/y..js", "%SRCROOT%"),
+    (".github/x.yml", ".github/x.yml", "%SRCROOT%"),
     ("~/x.js", "~/x.js", "%SRCROOT%"),
 ]
 
@@ -404,8 +435,8 @@ def test_pathological_uris_and_messages_are_read_in_linear_time():
 
 SECURITY_SEVERITY = [
     ("10.0", "CRITICAL"), ("9.0", "CRITICAL"), ("8.9", "HIGH"), ("7.0", "HIGH"), ("6.9", "MEDIUM"),
-    ("4.0", "MEDIUM"), ("3.9", "LOW"), ("0.1", "LOW"), ("0.0", "LOW"), ("0", "LOW"),
-    (9.8, "CRITICAL"), (7, "HIGH"), (4.5, "MEDIUM"), (0, "LOW"),
+    ("4.0", "MEDIUM"), ("3.95", "LOW"), ("3.9", "LOW"), ("0.1", "LOW"),
+    (9.8, "CRITICAL"), (7, "HIGH"), (4.5, "MEDIUM"), (0.1, "LOW"),
 ]
 
 
@@ -415,6 +446,22 @@ def test_security_severity_follows_github_thresholds(score, severity):
     for change in (with_rule_property("security-severity", score),
                    lambda d: (with_rule_property("security-severity", score)(d), with_result(level="note")(d))):
         assert load(semgrep_with(change))[0]["severity"] == severity
+
+
+@pytest.mark.parametrize("score", ["0.0", "0", "0.00", "0.05", 0, 0.0, -0.0])
+def test_security_severity_below_0_1_is_no_security_severity(score):
+    # GitHub code scanning: low is 0.1 to 3.9, and 0.0 has no security severity. The level decides,
+    # exactly as when the property is absent.
+    cases = [("error", "HIGH"), ("warning", "MEDIUM"), ("note", "LOW"), (None, "HIGH")]   # rule default: error
+    for level, severity in cases:
+        set_level = with_result(level=level) if level else (lambda d: None)
+        scored = load(semgrep_with(lambda d: (with_rule_property("security-severity", score)(d), set_level(d))))
+        unscored = load(semgrep_with(lambda d: (d["runs"][0]["tool"]["driver"]["rules"][0]["properties"]
+                                                .pop("security-severity", None), set_level(d))))
+        assert scored == unscored and scored[0]["severity"] == severity, level
+    finding = load(semgrep_with(lambda d: (with_rule_property("security-severity", score)(d),
+                                           with_result(level="error")(d))))[0]
+    assert priority(finding["severity"], False) == "P1"
 
 
 @pytest.mark.parametrize("score", ["10.1", "11", "-1", "-0.1", 10.5, -1, "high", "", " 7", "7.", "7.8.1",
