@@ -29,7 +29,7 @@ Full list: [mini-pc-acceptance.md](mini-pc-acceptance.md).
 
 ## Dependencies
 
-- Install the service from `requirements-service.lock` (audited: `pip check` and `pip-audit` clean); `requirements-service.txt` lists direct dependencies. The developer `requirements.txt` and the command line's `requirements-cli.txt` pin `semgrep==1.79.0`; [SECURITY.md](../SECURITY.md) records their pip-audit result.
+- Install the service from `requirements-service.lock` (audited 2026-12-01, with `opentelemetry-api==1.45.2`: `pip check` found no broken requirements, and `pip-audit -s osv --no-deps --disable-pip -r deploy/requirements-service.lock` found no known vulnerabilities); `requirements-service.txt` lists direct dependencies. The developer `requirements.txt` and the command line's `requirements-cli.txt` pin `semgrep==1.79.0`; [SECURITY.md](../SECURITY.md) records their pip-audit result.
 - The scanner is Semgrep 1.79.0, installed with pip from that pin unchanged into the scanner image, apart from the service environment ([decision 0002](../docs/decisions/0002-durable-scanner.md)). The newest Semgrep tested, 1.182.1, is not used: its pins on `mcp` and `opentelemetry-api` block patched versions. Do not suppress the findings or bypass the resolver.
 - The final image needs its own OS/container audit.
 

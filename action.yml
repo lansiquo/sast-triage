@@ -42,7 +42,7 @@ runs:
       run: |
         python3 -I -m venv "$RUNNER_TEMP/sast-triage-venv"
         "$RUNNER_TEMP/sast-triage-venv/bin/python" -I -m pip install --quiet --disable-pip-version-check \
-          -r "$GITHUB_ACTION_PATH/requirements-cli.txt"
+          --require-hashes --only-binary :all: -r "$GITHUB_ACTION_PATH/requirements-cli.lock"
     - name: Scan
       shell: bash
       env:

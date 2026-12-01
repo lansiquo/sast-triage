@@ -40,7 +40,8 @@ All five inputs are optional (defaults shown):
 | `sarif` | `""` | Also write the findings to this file, passed as `--sarif` |
 | `annotations` | `"false"` | `"true"` adds `--github-annotations`. `"false"` adds nothing. Other values stop the step with exit status 2 |
 
-The step fails when the gate fails and writes the job summary. It installs only `requirements-cli.txt`,
+The step fails when the gate fails and writes the job summary. It installs only the packages
+`requirements-cli.lock` pins by version and hash ([details](docs/github-action.md#pinned-dependencies)),
 and it uses no token and no other actions.
 
 Code scanning needs your own upload step, with `security-events: write`:

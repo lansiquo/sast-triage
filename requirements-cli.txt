@@ -1,4 +1,5 @@
 # The command-line scan (scan_repo.py) and the GitHub Action need only these.
 # Semgrep is pinned to the version the rules are tested on.
+# The Action installs requirements-cli.lock, generated from this file: see docs/github-action.md.
 semgrep==1.79.0
 certifi>=2024.2.2
