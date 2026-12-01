@@ -158,9 +158,9 @@ def scan_checkout(tmp_path, workspace, **variables):
     (runner_temp / 'sast-triage-venv').symlink_to(sys.prefix, target_is_directory=True)
     summary = tmp_path / 'summary.md'
     result = run_step('Scan', workspace, runner_temp, GITHUB_ACTION_PATH=str(ROOT),
-                      GITHUB_STEP_SUMMARY=str(summary), SAST_PATH='.', SAST_BASE='none', SAST_TIMEOUT='',
+                      GITHUB_STEP_SUMMARY=str(summary), SAST_PATH='.', SAST_TIMEOUT='',
                       SAST_SARIF='', SAST_ANNOTATIONS='false', PRSEC_LOAD_DOTENV='0', PRSEC_MODE='local',
-                      PRSEC_SCANNER_BACKEND='local', **variables)
+                      PRSEC_SCANNER_BACKEND='local', **{'SAST_BASE': 'none', **variables})
     return result, summary.read_bytes() if summary.exists() else b''
 
 
@@ -187,6 +187,30 @@ def test_scan_step_writes_a_utf8_summary_without_python_variables(tmp_path, lang
 
     assert result.returncode == 1, result.stderr
     assert '**Gate: FAIL** \u2014 1 new P1 finding'.encode('utf-8') in summary
+
+
+# A pull request's base is the remote-tracking branch named in full, so a tag named origin/main can't stand in for it.
+def test_scan_step_compares_a_pull_request_with_its_base_branch_when_a_tag_has_the_same_short_name(tmp_path):
+    def git(*args, cwd):
+        subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *args], cwd=cwd, check=True,
+                       capture_output=True, env={'HOME': str(tmp_path), 'PATH': '/usr/bin:/bin'})
+
+    origin, workspace = tmp_path / 'origin', tmp_path / 'workspace'
+    origin.mkdir()
+    (origin / 'app.js').write_text('const total = 1;\n')
+    git('init', '-q', '-b', 'main', cwd=origin)
+    git('add', '.', cwd=origin)
+    git('commit', '-q', '-m', 'base', cwd=origin)
+    git('clone', '-q', str(origin), str(workspace), cwd=tmp_path)
+    git('switch', '-q', '-c', 'pr', cwd=workspace)
+    (workspace / 'app.js').write_text('const total = eval(req.body.preTax);\n')
+    git('commit', '-q', '-am', 'pr', cwd=workspace)
+    git('tag', 'origin/main', 'HEAD', cwd=workspace)
+
+    result, summary = scan_checkout(tmp_path, workspace, SAST_BASE='', GITHUB_BASE_REF='main')
+
+    assert result.returncode == 1, result.stderr
+    assert b'**Gate: FAIL**' in summary
 
 
 # The `annotations` input is "true" or "false". Any other value stops the Scan step before the scan, and

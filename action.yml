@@ -53,7 +53,7 @@ runs:
         SAST_ANNOTATIONS: ${{ inputs.annotations }}
       run: |
         base="$SAST_BASE"
-        if [ -z "$base" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then base="origin/$GITHUB_BASE_REF"; fi
+        if [ -z "$base" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then base="refs/remotes/origin/$GITHUB_BASE_REF"; fi
         if [ "$base" = "none" ]; then base=""; fi
         args=(--markdown "$RUNNER_TEMP/sast-triage.md")
         if [ -n "$base" ]; then args+=(--base "$base"); fi

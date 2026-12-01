@@ -41,15 +41,17 @@ What these rules don't flag:
 
 - `py-sql-formatted-query` and `js-sql-formatted-query` (medium, CWE-89) flag a SQL query built with `%`,
   `format`, an f-string, `+` or a template literal from any value. When the same line also carries
-  request data, only the high-severity finding is reported.
+  request data, only the high-severity finding is reported, unless just one of the two is new.
 - `py-weak-password-hash` and `js-weak-password-hash` (high, CWE-916) flag md5 or sha1 applied to
   something named like a password, passphrase or secret.
 
 ## Python (15 more)
 
 - High: `yaml.load` without a safe loader, `yaml.unsafe_load`, `pickle.load` and `pickle.loads`;
-  `os.system`, `os.popen` and `subprocess` with `shell=True`; `eval` and `exec`; `requests` with
-  `verify=False`; `tarfile.extractall`.
+  `os.system`, `os.popen`, `subprocess` `run`, `call`, `check_call`, `check_output` and `Popen` with
+  `shell=True`, and `subprocess.getoutput` and `getstatusoutput`, which always use a shell; `eval` and
+  `exec`; `requests` with `verify=False`; `tarfile.extractall` on an archive from `tarfile.open`, called
+  directly, in a `with` block or on a variable it was assigned to.
 - Medium: `hashlib.md5` and `sha1` (not with `usedforsecurity=False`); the `random` module;
   `tempfile.mktemp`.
 

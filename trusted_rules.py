@@ -103,15 +103,20 @@ rules:
     message: subprocess with shell=True (possible injection)
     severity: ERROR
     languages: [python]
-    patterns:
-      - pattern: subprocess.$F(..., shell=True, ...)
-      - metavariable-pattern:
-          metavariable: $F
-          pattern-either:
-            - pattern: run
-            - pattern: call
-            - pattern: Popen
-            - pattern: check_output
+    pattern-either:
+      - patterns:
+          - pattern: subprocess.$F(..., shell=True, ...)
+          - metavariable-pattern:
+              metavariable: $F
+              pattern-either:
+                - pattern: run
+                - pattern: call
+                - pattern: check_call
+                - pattern: check_output
+                - pattern: Popen
+      # These two always run their command through the shell.
+      - pattern: subprocess.getoutput(...)
+      - pattern: subprocess.getstatusoutput(...)
     metadata:
       cwe: CWE-78
       owasp: A03:2021
@@ -173,6 +178,10 @@ rules:
           with tarfile.open(...) as $TF:
             ...
             $TF.extractall(...)
+      - pattern: |
+          $TF = tarfile.open(...)
+          ...
+          $TF.extractall(...)
     metadata:
       cwe: CWE-22
 
