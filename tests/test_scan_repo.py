@@ -2483,6 +2483,9 @@ def test_a_finding_absent_from_the_base_stays_new_despite_a_matching_partial_fin
     # lib.js did not change since main: like a scan with --base, its finding is left out and counted.
     assert report['findings_left_out'] == 1 and report['files'] == ['app.js']
     assert report['scan'] == 'imported reports, changes since main'
+    # Several base reports count together.
+    assert imported(root, '--base', 'main', reports=[head], base_reports=[elsewhere, present]) == 1
+    assert [f[1] for f in labels(capsys)[1]] == [True, False]
     # Only the pre-existing P1 left: the gate passes.
     assert imported(root, '--base', 'main', reports=[sarif(('js/eval', 'app.js', 3, 'error'))],
                     base_reports=[present]) == 0
