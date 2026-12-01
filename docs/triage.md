@@ -99,16 +99,26 @@ yields no findings, never part of a list.
 
 ### File locations
 
-A location's `uri` must be a relative path inside the repository:
+A location's `uri` must be a relative path inside the repository. It is percent-decoded exactly once, as
+UTF-8, and every check below applies to the decoded path, so `%2e%2e/x.js` and `C%3A/x.js` are refused
+like `../x.js` and `C:/x.js`. A `%` not followed by two hex digits, or bytes that are not UTF-8, are
+malformed.
 
-- No scheme (`file:`, `https:`, or a Windows drive such as `C:`), no leading `/`, no `?` or `#`.
-- Percent-decoded exactly once, as UTF-8, so `%252e%252e` is a file named `%2e%2e`, not `..`. A `%` not
-  followed by two hex digits, or bytes that are not UTF-8, are malformed.
-- Before and after decoding: no `.` or `..` segment, no empty segment (`a//b`, a trailing `/`), no
-  backslash, and no control, terminal escape or bidirectional formatting character.
+- No empty segment: no leading `/` (an absolute or `//host` path), no trailing `/`, no `a//b`.
+- No segment that ends in `.` or a space, which refuses `.` and `..` and names such as `.. ` that Windows
+  may trim into them.
+- No colon, which refuses every scheme (`file:`, `https:`), Windows drive (`C:/x.js`), drive-relative
+  path (`C:x.js`) and file stream.
+- No backslash, which refuses Windows separators, rooted paths and UNC paths (`\\server\share`).
+- No `?` or `#`, and no control, terminal escape or bidirectional formatting character.
+- No `%` followed by two hex digits after decoding, so a path encoded twice (`%252e%252e`) is refused
+  rather than read as a name that a second decode would turn into `..`.
 - `uriBaseId` is missing or `%SRCROOT%`, the repository root whatever path the report declares for it, or
   another name declared in the run's `originalUriBaseIds` with a relative `uri` ending in `/` that passes
   the same checks and is based on nothing or on `%SRCROOT%`.
+
+The path that is returned is relative, uses `/`, and stays inside the repository under POSIX and Windows
+rules alike.
 
 The rule id, message, tool name and fingerprint may not hold control, terminal escape or bidirectional
 formatting characters either. Error messages name the run and result number and never repeat the report's
@@ -120,20 +130,26 @@ One table, in `analyzers/sarif_import.py`, gives each imported result a severity
 [priorities](#priorities) above then apply as for any other finding.
 
 A rule's `security-severity` property decides first. CodeQL writes it as a string such as `"7.8"`; a JSON
-number works too. The thresholds are GitHub code scanning's:
+number works too. The thresholds follow GitHub's
+[SARIF support for code scanning](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning)
+page:
 
 | `security-severity` | Severity |
 |---|---|
 | 9.0 to 10.0 | CRITICAL |
 | 7.0 to 8.9 | HIGH |
 | 4.0 to 6.9 | MEDIUM |
-| 0.0 to 3.9 | LOW |
+| 0.1 to 3.9 | LOW |
 
-Anything else in `security-severity` (above 10, below 0, text that is not a number, `NaN`) is malformed.
+A score between two rows, such as 3.95, takes the lower row. A score below 0.1, such as `0.0`, `0` or
+`0.00`, means no security severity, as on GitHub: the level decides, exactly as when the property is
+absent, so `0.0` on a rule at level `error` is HIGH. Anything else in `security-severity` (above 10, below
+0, text that is not a number, `NaN`) is malformed.
 
-Without it, the result's `level` decides, or else the rule's `defaultConfiguration.level`, or else
-`warning`, SARIF's default. Semgrep's SARIF puts its rule severity there: ERROR is `error`, WARNING is
-`warning` and INFO is `note`, so an imported Semgrep finding gets the severity its own scan would give.
+Without a security severity, the result's `level` decides, or else the rule's
+`defaultConfiguration.level`, or else `warning`, SARIF's default. Semgrep's SARIF puts its rule severity
+there: ERROR is `error`, WARNING is `warning` and INFO is `note`, so an imported Semgrep finding gets the
+severity its own scan would give.
 
 | Level | Severity |
 |---|---|

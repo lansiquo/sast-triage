@@ -23,15 +23,15 @@ MAX_STRING = 65_536             # characters in any string or object key
 MAX_INTEGER_DIGITS = 15         # digits in any JSON integer
 
 # The one severity table for imported results (F-3.2). A rule's numeric `security-severity`
-# (CodeQL; GitHub code scanning's thresholds) wins; otherwise the SARIF level decides.
-SECURITY_SEVERITY = ((9.0, "CRITICAL"), (7.0, "HIGH"), (4.0, "MEDIUM"), (0.0, "LOW"))
+# (CodeQL; GitHub code scanning's thresholds) wins; otherwise the SARIF level decides. GitHub reads a
+# score below 0.1, such as 0.0, as no security severity, so the level decides then too.
+SECURITY_SEVERITY = ((9.0, "CRITICAL"), (7.0, "HIGH"), (4.0, "MEDIUM"), (0.1, "LOW"))
 LEVEL_SEVERITY = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW", "none": "LOW"}
 DEFAULT_LEVEL = "warning"       # SARIF 2.1.0, 3.27.10: no level on the result or its rule
 
 RESULT_KINDS = {"fail", "pass", "review", "open", "notApplicable", "informational"}
 SOURCE_ROOT = "%SRCROOT%"
 
-SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")          # file:, https:, C: (a Windows drive)
 BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 # Control characters (C0, DEL and C1, which include terminal escapes) and the bidirectional
 # formatting characters that can make text read differently from what it is. A message may hold tabs
@@ -39,6 +39,10 @@ BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _FORMATTING = "\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
 UNSAFE_TEXT = re.compile(f"[\x00-\x08\x0b-\x1f{_FORMATTING}]")
 UNSAFE_NAME = re.compile(f"[\x00-\x1f{_FORMATTING}]")
+# In a decoded path: a colon (any scheme, a Windows drive or drive-relative path, an NTFS stream), a
+# backslash (a Windows separator, so UNC and rooted paths), `?` or `#` (a query or fragment), or a `%`
+# escape that would decode again.
+UNSAFE_PATH = re.compile(f"[\x00-\x1f{_FORMATTING}:\\\\?#]|%[0-9A-Fa-f]{{2}}")
 SECURITY_SEVERITY_TEXT = re.compile(r"^[0-9]{1,2}(?:\.[0-9]{1,3})?$")
 CODEQL_CWE = re.compile(r"^external/cwe/cwe-([0-9]{1,5})$", re.IGNORECASE)
 SEMGREP_CWE = re.compile(r"^CWE-([0-9]{1,5})(?::|$)", re.IGNORECASE)
@@ -281,18 +285,21 @@ def _location(location: Any, where: str, bases: Dict[str, str]) -> Tuple[str, in
 
 
 def _relative_path(uri: str, where: str) -> str:
-    """A repository-relative path from a relative URI reference, percent-decoded exactly once."""
-    if not uri or SCHEME.match(uri) or uri.startswith("/") or "?" in uri or "#" in uri \
-            or BAD_PERCENT.search(uri):
-        raise SarifImportError(f"{where}: the uri is not a relative file path")
+    """A repository-relative path from a relative URI reference.
+
+    One rule, applied to the decoded path only: percent-decode exactly once, then refuse anything that
+    is not plain `/`-separated names on POSIX and Windows alike. An empty segment covers a leading `/`
+    (absolute, `//host` UNC), a trailing `/` and `a//b`; a segment ending in `.` or a space covers `.`,
+    `..` and names such as `.. ` that Windows may trim into them.
+    """
+    if BAD_PERCENT.search(uri):
+        raise SarifImportError(f"{where}: the uri has a % not followed by two hex digits")
     try:
         path = unquote(uri, encoding="utf-8", errors="strict")
     except UnicodeDecodeError:
         raise SarifImportError(f"{where}: the uri does not decode to UTF-8") from None
-    for form in (uri, path):
-        if "\\" in form or UNSAFE_NAME.search(form) or form.startswith("/") \
-                or any(part in {"", ".", ".."} for part in form.split("/")):
-            raise SarifImportError(f"{where}: the uri is not a contained relative file path")
+    if UNSAFE_PATH.search(path) or any(part == "" or part.endswith((".", " ")) for part in path.split("/")):
+        raise SarifImportError(f"{where}: the uri is not a contained relative file path")
     return path
 
 
@@ -307,7 +314,9 @@ def _severity(result: Dict[str, Any], rule: Dict[str, Any], where: str) -> str:
             score = float(score)
         if type(score) not in (int, float) or not 0.0 <= score <= 10.0:
             raise SarifImportError(f"{where}: security-severity is not a number from 0.0 to 10.0")
-        return next(name for floor, name in SECURITY_SEVERITY if score >= floor)
+        for floor, name in SECURITY_SEVERITY:
+            if score >= floor:
+                return name
     level = result.get("level")
     if "level" not in result:
         configuration = rule.get("defaultConfiguration", {})
