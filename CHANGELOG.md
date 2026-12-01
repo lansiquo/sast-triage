@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.5] - 2026-12-01
 ### Security
 - **`--base` scans now stop with exit status 2 and name a changed Python, JavaScript or TypeScript file that is a symbolic link or can't be checked, as the GitHub App's check does, and full scans list the linked or uncheckable source files and folders they skip.** For example, a changed `web/app.js` behind a link loop, or a changed path over 4,096 characters, stops the scan with exit status 2, with no traceback, and a full scan of a folder lists a link loop as `symbolic link`. (GHSA-j5vv-6m5c-mfhx)
 - **A new finding is no longer merged into a pre-existing finding with the same CWE that starts on the same line; each is reported.** (GHSA-j5vv-6m5c-mfhx)
@@ -196,7 +197,8 @@ Upgrading from 1.0.0: the app reads `.env` only when `PRSEC_LOAD_DOTENV=1` (`mak
 ### Added
 - Initial tag and first protected merge baseline.
 
-[Unreleased]: https://github.com/lansiquo/sast-triage/compare/v2.6.4...HEAD
+[Unreleased]: https://github.com/lansiquo/sast-triage/compare/v2.6.5...HEAD
+[2.6.5]: https://github.com/lansiquo/sast-triage/compare/v2.6.4...v2.6.5
 [2.6.4]: https://github.com/lansiquo/sast-triage/compare/v2.6.3...v2.6.4
 [2.6.3]: https://github.com/lansiquo/sast-triage/compare/v2.6.2...v2.6.3
 [2.6.2]: https://github.com/lansiquo/sast-triage/compare/v2.6.1...v2.6.2
