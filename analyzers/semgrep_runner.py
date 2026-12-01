@@ -17,6 +17,8 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from analyzers.triage import severity_rank
+
 # --------------------------------- Public API ---------------------------------
 
 # The summary's explanation of "new"; scan_repo.py rewords it for a command-line scan.
@@ -263,23 +265,8 @@ def run_semgrep(
                 continue
             findings.append(f)
 
-    return _most_severe_per_flaw(findings)
-
-
-def _most_severe_per_flaw(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Keep one finding per file, line and CWE: the most severe.
-
-    Two rules can describe the same flaw on one line, for example a SQL query that
-    is built with string formatting (a warning) and also carries request data (an
-    error). Reporting both would only repeat it at a lower priority.
-    """
-    best: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
-    for f in findings:
-        if f.get("cwe"):
-            key = (f["path"], f["start_line"], f["cwe"])
-            if key not in best or _sev_order(f["severity"]) > _sev_order(best[key]["severity"]):
-                best[key] = f
-    return [f for f in findings if not f.get("cwe") or best[(f["path"], f["start_line"], f["cwe"])] is f]
+    # Repeats of one flaw are removed after triage (analyzers.triage), which knows which findings are new.
+    return findings
 
 
 def to_github_annotations(
@@ -663,8 +650,7 @@ def _annotation_level(f: Dict[str, Any]) -> str:
 
 
 def _sev_order(sev: str) -> int:
-    m = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
-    return m.get((sev or "").upper(), 1)
+    return severity_rank(sev)
 
 
 def _chunk(items: List[str], size: int) -> Iterable[List[str]]:

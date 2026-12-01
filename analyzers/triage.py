@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Set
 # line 12, the new file's 6 lines from line 12. An omitted count means 1.
 HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 PRIORITY_ORDER = {"P1": 0, "P2": 1, "P3": 2}
+SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 
 # File types the service-owned rules cover. Everything else is never staged.
 PYTHON_EXTENSIONS = (".py",)
@@ -168,6 +169,11 @@ def is_test_path(path: str) -> bool:
     return False
 
 
+def severity_rank(severity: str) -> int:
+    """1 (low) to 4 (critical); anything unknown ranks as low."""
+    return SEVERITY_ORDER.get((severity or "").upper(), 1)
+
+
 # P1: high/critical in runtime code. Fix before merging.
 # P2: high/critical in test code, or medium in runtime code. Schedule it.
 # P3: everything else. Batch it with routine cleanup.
@@ -264,9 +270,29 @@ def triage(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[int]]
         test_code = is_test_path(f["path"])
         ranked.append(dict(f, new=reason is not None, new_because=reason, test_code=test_code,
                            priority=priority(f["severity"], test_code, f.get("confidence"), f.get("likelihood"))))
+    ranked = most_severe_per_flaw(ranked)
     # P1 first, new before pre-existing, then by file and line.
     ranked.sort(key=lambda f: (PRIORITY_ORDER[f["priority"]], not f["new"], f["path"], f["start_line"]))
     return ranked
+
+
+def most_severe_per_flaw(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep one triaged finding per file, line, CWE and label (new or pre-existing): the most severe.
+
+    Two rules can describe the same flaw on one line, for example a SQL query that
+    is built with string formatting (a warning) and also carries request data (an
+    error). Reporting both would only repeat it at a lower priority. A new finding is
+    never dropped for a pre-existing one: that would hide a change from the gate.
+    """
+    def key(f):
+        return f["path"], f["start_line"], f["cwe"], f["new"]
+
+    best: Dict[Any, Dict[str, Any]] = {}
+    for f in findings:
+        if f.get("cwe") and (key(f) not in best
+                             or severity_rank(f["severity"]) > severity_rank(best[key(f)]["severity"])):
+            best[key(f)] = f
+    return [f for f in findings if not f.get("cwe") or best[key(f)] is f]
 
 
 def gate(findings: List[Dict[str, Any]]) -> str:

@@ -41,8 +41,14 @@ PYTHON_CASES = {
     'py-insecure-deserialization-pickle-load': (['pickle.load(stream)'], ['json.load(stream)']),
     'py-os-system': (['os.system(cmd)'], ['os.getcwd()']),
     'py-os-popen': (['os.popen(cmd)', 'os.popen3(cmd)'], ['os.path.join(a, b)']),
-    'py-subprocess-shell-true': (['subprocess.run(cmd, shell=True)', 'subprocess.check_output(cmd, shell=True)'],
-                                 ["subprocess.run(['git', 'log'], check=True)", 'subprocess.run(cmd, shell=False)']),
+    'py-subprocess-shell-true': (['subprocess.run(cmd, shell=True)', 'subprocess.check_output(cmd, shell=True)',
+                                  'subprocess.call(cmd, shell=True)', 'subprocess.check_call(cmd, shell=True)',
+                                  'subprocess.Popen(cmd, shell=True)', 'subprocess.getoutput(cmd)',
+                                  'subprocess.getstatusoutput(cmd)',
+                                  'from subprocess import check_call\ncheck_call(cmd, shell=True)'],
+                                 ["subprocess.run(['git', 'log'], check=True)", 'subprocess.run(cmd, shell=False)',
+                                  "subprocess.check_call(['git', 'log'])", 'subprocess.check_call(cmd, shell=False)',
+                                  'subprocess.list2cmdline(args)']),
     'py-dangerous-eval': (['eval(expr)'], ['ast.literal_eval(expr)']),
     'py-dangerous-exec': (['exec(code)'], ['executor.submit(job)']),
     'py-requests-disable-verify': (['requests.get(url, verify=False)', 'requests.post(url, data=d, verify=False)'],
@@ -50,8 +56,12 @@ PYTHON_CASES = {
     'py-random-for-secrets': (['random.randint(100000, 999999)'], ['secrets.token_hex(16)']),
     'py-tempfile-mktemp': (['tempfile.mktemp()'], ['tempfile.mkstemp()']),
     'py-tarfile-extractall': (['tarfile.open(path).extractall(dest)',
-                               'with tarfile.open(path) as archive:\n    archive.extractall(dest)'],
-                              ['tarfile.open(path).getnames()']),
+                               'with tarfile.open(path) as archive:\n    archive.extractall(dest)',
+                               'archive = tarfile.open(path)\narchive.extractall(dest)',
+                               'archive = tarfile.open(path)\ntry:\n    archive.extractall(dest)\nfinally:\n'
+                               '    archive.close()'],
+                              ['tarfile.open(path).getnames()', 'archive = tarfile.open(path)\narchive.getnames()',
+                               'archive = tarfile.open(path)\nother.extractall(dest)']),
     'py-sql-injection': ([
         # Also a formatted query: the runner keeps only the more severe finding for the line.
         FLASK_APP + "def find(cur):\n    name = request.args['name']\n    cur.execute(f\"SELECT * FROM users WHERE name = '{name}'\")",
@@ -369,7 +379,8 @@ def scan(tmp_path, monkeypatch, sources):
     rules = tmp_path.parent / f'{tmp_path.name}-rules.yaml'
     rules.write_text(OFFLINE_RULESET)
     found = {name: set() for name in sources}
-    for f in run_semgrep(sorted(sources), str(tmp_path), config=str(rules)):
+    # As the scan reports them: triage() keeps one finding per flaw on a line (no diff, so all are new).
+    for f in triage(run_semgrep(sorted(sources), str(tmp_path), config=str(rules)), {}):
         found[f['path']].add(f['rule_id'])
     return found
 
