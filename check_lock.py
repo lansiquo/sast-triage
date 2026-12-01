@@ -1,4 +1,4 @@
-"""Refuse a pip lock file unless every requirement is `name==version`, an optional marker, and sha256 hashes.
+"""Refuse a pip lock file unless it has requirements and each is `name==version`, an optional marker and sha256 hashes.
 
 The Action's install step runs this before pip, so what the lock may install does not depend on how the
 runner's pip version reads a line: `pip install --require-hashes` alone accepts a hashed line with a range
@@ -8,11 +8,17 @@ import re
 import sys
 
 COMMENT = re.compile(r'(^|\s+)#.*$')
+# An environment marker is comparisons of a marker variable with a quoted value, joined by `and` or `or`.
+# The value allows no space, `-`, `:`, `/`, `@`, `$` or `#`, so the marker can hold no second requirement,
+# URL, option, hash or variable.
+COMPARISON = (r'(?:\( ?)*(?:python_version|python_full_version|os_name|sys_platform|platform_release'
+              r'|platform_system|platform_version|platform_machine|platform_python_implementation'
+              r'|implementation_name|implementation_version)'
+              r'(?: ?(?:===|[=!<>~]=|[<>]) ?| (?:not )?in )(?:\'[A-Za-z0-9_.]*\'|"[A-Za-z0-9_.]*")(?: ?\))*')
 # A name, `==` and an exact public version (no `*`, no `===`), an optional environment marker, then hashes.
-# The marker allows no `-`, `:`, `/`, `@`, `$` or `#`, so it can hold no URL, option, hash or variable.
 LINE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?'
                   r'==[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc|\.post|\.dev)[0-9]+)*(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?'
-                  r'(?: ?; ?[A-Za-z0-9_.\'"<>=!~ ()]+?)?'
+                  rf'(?: ?; ?{COMPARISON}(?: (?:and|or) {COMPARISON})*)?'
                   r'(?: +--hash=sha256:[0-9a-f]{64})+')
 
 
@@ -34,13 +40,17 @@ def logical_lines(text):
 
 
 def problems(text):
-    """Each refused line as `line N: text`."""
-    found = []
+    """Each refused line as `line N: text`, or why the lock as a whole is refused."""
+    found, requirements = [], 0
     for number, line in logical_lines(text):
-        line = ' '.join(COMMENT.sub('', line).split())
-        if line and not LINE.fullmatch(line):
-            found.append(f'line {number}: {line[:200]}')
-    return found
+        line = COMMENT.sub('', line)
+        if line.strip():
+            requirements += 1
+            # pip splits a line's options at spaces only, so any other whitespace is refused, not normalised.
+            if re.search(r'[^\S ]', line) or not LINE.fullmatch(' '.join(line.split())) \
+                    or line.count('(') != line.count(')'):
+                found.append(f'line {number}: {line.strip()[:200]!r}')
+    return found if requirements else ['has no requirement lines']
 
 
 def main(argv):
