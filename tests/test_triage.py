@@ -1,4 +1,6 @@
 """Triage: which findings a pull request introduced, and how urgent they are. Offline only."""
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -7,7 +9,7 @@ import app
 from analyzers import semgrep_runner as runner
 from analyzers.semgrep_runner import add_fingerprints, summarize_findings, to_github_annotations
 from analyzers.triage import (ChangedLines, added_lines, baseline_counts, changed_lines, gate, is_source_path,
-                              is_test_path, needs_base, priority, triage)
+                              is_test_path, label, needs_base, priority, triage)
 
 # Two hunks: line 2 changed, line 3 added, then line 22 changed further down.
 PATCH = """@@ -1,4 +1,5 @@
@@ -498,3 +500,84 @@ def test_summary_gate_list_keeps_a_file_name_inside_its_code_span_and_on_its_lin
     assert len(md.split('\n')) == len(summarize_findings(triage([finding('a.py', 3), finding('app.py', 4)],
                                                                 {'a.py': None, 'app.py': None}))[1].split('\n'))
     assert '\r' not in md and md.count('`') == 4
+
+
+
+# One labelling path (W-sast-triage-7): the command line and the App both label through triage.label().
+
+LABEL_CASES = {   # head text, base text, the line Semgrep finds the risk on in the head and in the base
+    'changed line': ('import os\nos.system(cmd)\n', 'import os\nos.system(other)\n', 2, None),
+    'moved down, base has it': ('import os\n# note\nos.system(cmd)\n', 'import os\nos.system(cmd)\n', 3, 2),
+    'untouched, base lacks it': ('cmd = request.args["c"]\nos.system(cmd)\n', 'cmd = "ls"\nos.system(cmd)\n', 2, None),
+    'base has it on another line': ('x = 2\nos.system(cmd)\n\nos.system(cmd)\n',
+                                    'x = 1\nos.system(cmd)\n\nos.system(cmd)\n', 4, 2),
+}
+
+
+def committed(root, base_text, head_text):
+    """A git repository whose main branch has app.py as base_text and whose HEAD has it as head_text; the diff."""
+    from test_scan_repo import git
+    root.mkdir(parents=True)
+    (root / 'app.py').write_text(base_text)
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'base')
+    git(root, 'switch', '-q', '-c', 'feature')
+    (root / 'app.py').write_text(head_text)
+    git(root, 'commit', '-q', '-am', 'head')
+    patch = subprocess.run(['git', '-C', str(root), 'diff', '--unified=0', 'main...HEAD', '--', 'app.py'],
+                           capture_output=True, text=True, check=True).stdout
+    return patch[patch.index('\n@@') + 1:]
+
+
+def test_the_cli_and_the_app_label_the_same_findings_identically_through_one_function(tmp_path, monkeypatch,
+                                                                                      capsys):
+    import scan_repo
+    from analyzers import triage as shared
+    assert scan_repo.label is shared.label and app.label is shared.label
+    seen = set()
+    for number, (name, (head_text, base_text, head_line, base_line)) in enumerate(LABEL_CASES.items()):
+        def scan(snapshot):
+            line = head_line if snapshot == 'head' else base_line
+            return [finding('app.py', line)] if line else []
+
+        root = tmp_path / str(number) / 'cli'
+        patch = committed(root, base_text, head_text)
+        monkeypatch.setattr(scan_repo, 'run_semgrep', lambda files, repo_root, **k: scan(
+            'base' if Path(repo_root).name.startswith('prsec_scan_base_') else 'head'))
+        scan_repo.main([str(root), '--base', 'main', '--json'])
+        from_cli = [(f['start_line'], f['new'], f['new_because'], f['priority'])
+                    for f in json.loads(capsys.readouterr().out)['findings']]
+        calls = []
+        monkeypatch.setattr(app, 'label', lambda *a: calls.append(shared.label(*a)) or calls[-1])
+        run_pipeline_with_base(tmp_path / str(number) / 'app', monkeypatch, head_text, base_text,
+                               lambda snapshot: scan(snapshot.name), {'app.py': added_lines(patch)})
+        from_app = [(f['start_line'], f['new'], f['new_because'], f['priority']) for f in calls[0][0]]
+        assert from_cli == from_app and len(from_cli) == 1, name
+        seen.add(from_cli[0][1:3])
+    assert seen == {(True, 'changed lines'), (False, None), (True, 'not in the base version')}
+
+
+def test_label_reads_only_the_base_files_that_decide_a_label():
+    asked = []
+    changed = {'app.py': ChangedLines({1}, [(2, 0)]), 'added.py': None}
+    findings = [finding('app.py', 1), finding('app.py', 2, fingerprint='x'), finding('added.py', 1)]
+    labelled, complete = label(findings, changed, {'app.py': 'old.py'},
+                               lambda paths: asked.append(paths) or [finding('old.py', 2, fingerprint='x')])
+    assert asked == [['old.py']] and complete
+    assert sorted((f['path'], f['start_line'], f['new_because']) for f in labelled) == [
+        ('added.py', 1, 'changes unknown'), ('app.py', 1, 'changed lines'), ('app.py', 2, None)]
+    # A base that can't be scanned makes every finding on unchanged lines new, and the caller is told.
+    labelled, complete = label(findings, changed, {'app.py': 'old.py'}, lambda paths: None)
+    assert not complete and all(f['new'] for f in labelled)
+    # Without a base, only the changed lines decide, as triage() does.
+    assert label(findings, changed) == (triage(findings, changed), True)
+
+
+def test_a_base_finding_from_another_tool_never_matches():
+    changed = {'app.py': ChangedLines(set(), [(1, 0)])}
+    head = [finding('app.py', 1, fingerprint='x', tool='CodeQL')]
+    for base_tool, new in (('CodeQL', False), ('Semgrep OSS', True), (None, True)):
+        labelled, _ = label(head, changed, {'app.py': 'app.py'},
+                            lambda paths: [finding('app.py', 1, fingerprint='x', tool=base_tool)])
+        assert labelled[0]['new'] is new, base_tool

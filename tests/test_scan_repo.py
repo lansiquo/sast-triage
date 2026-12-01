@@ -2374,3 +2374,185 @@ def test_command_line_scans_a_directory_that_starts_with_a_dash_after_double_das
             scan_repo.main(arguments)
         assert error.value.code == code, arguments
         assert text in getattr(capsys.readouterr(), stream), arguments
+
+
+# --import-sarif: triage a Semgrep or CodeQL report instead of scanning (F-3.3, F-3.4).
+
+FIXTURES = ROOT / 'tests' / 'fixtures' / 'sarif'
+# The files the fixture reports name, long enough for every region they give.
+REPORTED = {'src/server.js': '\n'.join(f'const line{n} = {n};' for n in range(1, 31)),
+            'app/util.py': "import hashlib\n\n\nhashlib.md5(b'x')\nprint(1)",
+            '__tests__/server.test.js': '\n'.join(f'// {n}' for n in range(1, 8))}
+REPOSITORY = 'https://github.com/example/project'
+
+
+def sarif(*results, tool='Scanner', repository=None, **run):
+    """A minimal SARIF 2.1.0 report: (rule id, path, line, level) per result."""
+    run = {'tool': {'driver': {'name': tool}}, 'results': [
+        {'ruleId': rule, 'level': level, 'message': {'text': 'Risk'},
+         'partialFingerprints': {'primaryLocationLineHash': 'same:1'},
+         'locations': [{'physicalLocation': {'artifactLocation': {'uri': path}, 'region': {'startLine': line}}}]}
+        for rule, path, line, level in results], **run}
+    if repository:
+        run['versionControlProvenance'] = [{'repositoryUri': repository}]
+    return json.dumps({'version': '2.1.0', 'runs': [run]})
+
+
+def imported(root, *args, reports=(), base_reports=()):
+    """scan_repo.main with each report written to a file outside the project, and --json."""
+    argv = [str(root), '--json', *args]
+    for flag, texts in (('--import-sarif', reports), ('--base-sarif', base_reports)):
+        for number, text in enumerate(texts):
+            path = root.parent / f'{flag[2:]}-{number}.sarif'
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+            argv += [flag, str(path)]
+    return scan_repo.main(argv)
+
+
+def labels(capsys):
+    report = json.loads(capsys.readouterr().out)
+    return report, [(f['priority'], f['new'], f['path'], f['start_line'], f['rule_id']) for f in report['findings']]
+
+
+def test_import_exits_1_for_a_new_p1_in_a_semgrep_or_codeql_report_or_both(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: pytest.fail('an import scans nothing'))
+    root = project(tmp_path / 'project', REPORTED)
+    semgrep, codeql = ((FIXTURES / name).read_text() for name in ('semgrep.sarif', 'codeql.sarif'))
+    assert imported(root, reports=[semgrep]) == 1
+    report, found = labels(capsys)
+    assert found == [('P1', True, 'src/server.js', 12, 'example.js-cross-site-scripting'),
+                     ('P2', True, 'app/util.py', 4, 'example.py-weak-hash'),
+                     ('P3', True, '__tests__/server.test.js', 7, 'example.js-debug-log')]
+    assert report['conclusion'] == 'failure' and report['scan'] == 'imported reports, full: every finding counts as new'
+    assert report['rules'] is None and report['findings_left_out'] == 0 and report['files_scanned'] == 3
+    assert report['reports'] == [str(tmp_path / 'import-sarif-0.sarif')] and report['base_reports'] == []
+    assert imported(root, reports=[codeql]) == 1
+    assert labels(capsys)[1][:2] == [('P1', True, 'src/server.js', 12, 'js/reflected-xss'),
+                                     ('P1', True, 'src/server.js', 20, 'js/code-injection')]
+    assert imported(root, reports=[semgrep, codeql]) == 1   # two scanners, one gate
+    report, found = labels(capsys)
+    assert len(found) == 6 and report['counts']['P1'] == {'new': 3, 'pre-existing': 0}
+    # sast-triage's own fingerprint of the covered lines replaces the report's partialFingerprints value.
+    assert all(re.fullmatch('[0-9a-f]{16}', f['fingerprint']) for f in report['findings'])
+
+
+def test_import_exits_0_for_a_complete_clean_report(tmp_path, capsys):
+    root = project(tmp_path / 'project', REPORTED)
+    assert imported(root, reports=[sarif()]) == 0                                # no results at all
+    report, found = labels(capsys)
+    assert report['conclusion'] == 'success' and found == []
+    assert imported(root, reports=[sarif(('r', 'app/util.py', 4, 'warning'), ('r', 'src/server.js', 1, 'note'),
+                                         ('r', '__tests__/server.test.js', 7, 'error'))]) == 0   # no P1
+    assert [f[0] for f in labels(capsys)[1]] == ['P2', 'P2', 'P3']
+    assert scan_repo.main([str(root), '--import-sarif', str(FIXTURES / 'semgrep.sarif')]) == 1   # console report
+    out = capsys.readouterr().out
+    assert 'sast-triage import of 1 SARIF report for' in out and 'Imported reports, full: FAILURE' in out
+    assert '  [P1, new] src/server.js:12  example.js-cross-site-scripting' in out
+
+
+def changed_repository(tmp_path):
+    """main has app.js with a risk on line 2 and an unchanged lib.js; the feature branch adds line 1 to app.js."""
+    root = project(tmp_path / 'project', {'app.js': 'run(a)\neval(b)\nok()', 'lib.js': 'eval(c)'})
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'base')
+    git(root, 'switch', '-q', '-c', 'feature')
+    project(root, {'app.js': 'eval(new)\nrun(a)\neval(b)\nok()'})
+    git(root, 'commit', '-q', '-am', 'feature')
+    return root
+
+
+def test_a_finding_absent_from_the_base_stays_new_despite_a_matching_partial_fingerprint(tmp_path, capsys):
+    root = changed_repository(tmp_path)
+    head = sarif(('js/eval', 'app.js', 1, 'error'), ('js/eval', 'app.js', 3, 'error'), ('js/eval', 'lib.js', 1, 'error'))
+    # The base report has the rule and the very same partialFingerprints value, but on another line (run(a)).
+    elsewhere = sarif(('js/eval', 'app.js', 1, 'error'))
+    assert imported(root, '--base', 'main', reports=[head], base_reports=[elsewhere]) == 1
+    report, found = labels(capsys)
+    assert found == [('P1', True, 'app.js', 1, 'js/eval'), ('P1', True, 'app.js', 3, 'js/eval')]
+    assert report['findings'][1]['new_because'] == 'not in the base version'
+    # Same line but another rule or another tool: still absent from the base.
+    for base in (sarif(('js/other', 'app.js', 2, 'error')), sarif(('js/eval', 'app.js', 2, 'error'), tool='Other')):
+        assert imported(root, '--base', 'main', reports=[head], base_reports=[base]) == 1
+        assert labels(capsys)[1][1][1] is True
+    # The base report has it on the line the diff says line 3 came from: pre-existing, whatever its fingerprint.
+    present = sarif(('js/eval', 'app.js', 2, 'error')).replace('same:1', 'different:9')
+    assert imported(root, '--base', 'main', reports=[head], base_reports=[present]) == 1   # line 1 is new
+    report, found = labels(capsys)
+    assert found == [('P1', True, 'app.js', 1, 'js/eval'), ('P1', False, 'app.js', 3, 'js/eval')]
+    # lib.js did not change since main: like a scan with --base, its finding is left out and counted.
+    assert report['findings_left_out'] == 1 and report['files'] == ['app.js']
+    assert report['scan'] == 'imported reports, changes since main'
+    # Only the pre-existing P1 left: the gate passes.
+    assert imported(root, '--base', 'main', reports=[sarif(('js/eval', 'app.js', 3, 'error'))],
+                    base_reports=[present]) == 0
+    # A finding past the end of the file (a report of another version) can't match the base: new.
+    assert imported(root, '--base', 'main', reports=[sarif(('js/eval', 'app.js', 9, 'error'))],
+                    base_reports=[sarif(('js/eval', 'app.js', 8, 'error'))]) == 1
+
+
+def test_import_usage_errors_exit_2(tmp_path, capsys):
+    root = project(tmp_path / 'project', REPORTED)
+    report = str(FIXTURES / 'semgrep.sarif')
+    for argv in (['--base-sarif', report], ['--import-sarif', report, '--base-sarif', report],
+                 ['--import-sarif', report, '--base', 'main']):
+        with pytest.raises(SystemExit) as stopped:
+            scan_repo.main([str(root), *argv])
+        assert stopped.value.code == 2, argv
+    err = capsys.readouterr().err
+    assert err.count('--base-sarif needs --import-sarif and --base') == 2
+    assert '--import-sarif with --base needs --base-sarif' in err
+
+
+def nested_report(depth):
+    return '{"version": "2.1.0", "runs": [], "x": ' + '[' * depth + ']' * depth + '}'
+
+
+HOSTILE_REPORTS = {
+    'not JSON': b'{"version": "2.1.0", "runs": [',
+    'not SARIF 2.1.0': json.dumps({'version': '2.0.0', 'runs': []}).encode(),
+    'over 16 MiB': b' ' * (16 * 1024 * 1024 + 1),
+    'nested past the limit': nested_report(65).encode(),
+    'nested past the parser': nested_report(100_000).encode(),
+    'over 100000 results': ('{"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "t"}}, "results": ['
+                            + ','.join(['{}'] * 100_001) + ']}]}').encode(),
+    'not UTF-8': sarif(('r', 'app/util.py', 4, 'error')).replace('Risk', 'R\udcffisk').encode('utf-8', 'surrogateescape'),
+    'an unpaired surrogate escape': sarif(('r', 'app/util.py', 4, 'error')).replace('Risk', 'R\\ud800isk').encode(),
+    'a byte order mark': b'\xef\xbb\xbf' + sarif().encode(),
+    'a duplicate key': sarif().replace('"version": "2.1.0"', '"version": "2.1.0", "version": "2.1.0"').encode(),
+    'a run that failed': sarif(invocations=[{'executionSuccessful': False}]).encode(),
+}
+HOSTILE_PATHS = ['../outside.py', '/etc/passwd', 'file:///etc/passwd', '%2e%2e/outside.py', 'app/../../x.py',
+                 'C:/x.py', 'app\\util.py', 'linked/util.py', 'missing.py', 'big.py']
+
+
+@pytest.mark.parametrize('name', sorted(HOSTILE_REPORTS) + HOSTILE_PATHS + ['a directory', 'other repository'])
+def test_hostile_reports_exit_2_with_no_result_and_no_traceback(tmp_path, capsys, name):
+    root = project(tmp_path / 'project', REPORTED)
+    (root / 'linked').symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / 'util.py').write_text("import hashlib\n\n\nhashlib.md5(b'x')")   # what the link leads to
+    (root / 'big.py').write_text('x = 1\n' * 200_000)                                # over 1 MiB
+    out = tmp_path / 'out.sarif'
+    flags = ['--sarif', str(out), '--markdown', str(tmp_path / 'out.md')]
+    if name == 'a directory':
+        status = scan_repo.main([str(root), *flags, '--import-sarif', str(tmp_path)])
+    elif name == 'other repository':
+        # A base report that names another repository than the head report: refused, as is a head report pair.
+        root = changed_repository(tmp_path / 'git')
+        head = sarif(('js/eval', 'app.js', 3, 'error'), repository=REPOSITORY)
+        status = imported(root, '--base', 'main', *flags, reports=[head],
+                          base_reports=[sarif(('js/eval', 'app.js', 2, 'error'), repository=REPOSITORY + '-fork')])
+        assert imported(root, reports=[head, sarif(repository='https://github.com/other/project')]) == 2
+        assert imported(root, '--base', 'main', reports=[head], base_reports=[  # the same, spelled another way
+            sarif(('js/eval', 'app.js', 2, 'error'), repository=REPOSITORY.upper() + '.git/')]) == 0
+        capsys.readouterr()
+        status = imported(root, '--base', 'main', *flags, reports=[head],
+                          base_reports=[sarif(repository=REPOSITORY + '-fork')])
+    elif name in HOSTILE_REPORTS:
+        status = imported(root, *flags, reports=[HOSTILE_REPORTS[name]])
+    else:
+        status = imported(root, *flags, reports=[sarif(('r', name, 4, 'error'))])
+    captured = capsys.readouterr()
+    assert status == 2 and captured.out == '', name
+    assert captured.err.startswith('error: ') and 'no result issued' in captured.err and 'Traceback' not in captured.err
+    assert not out.exists() and not (tmp_path / 'out.md').exists()
