@@ -1,0 +1,70 @@
+{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "invocations": [{"executionSuccessful": true, "toolExecutionNotifications": []}],
+      "tool": {
+        "driver": {
+          "name": "Semgrep OSS",
+          "semanticVersion": "1.79.0",
+          "rules": [
+            {
+              "id": "example.js-cross-site-scripting",
+              "name": "example.js-cross-site-scripting",
+              "shortDescription": {"text": "Semgrep Finding: example.js-cross-site-scripting"},
+              "defaultConfiguration": {"level": "error"},
+              "properties": {
+                "precision": "very-high",
+                "tags": ["CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')",
+                         "OWASP-A03:2021 - Injection", "security"]
+              }
+            },
+            {
+              "id": "example.py-weak-hash",
+              "name": "example.py-weak-hash",
+              "shortDescription": {"text": "Semgrep Finding: example.py-weak-hash"},
+              "defaultConfiguration": {"level": "warning"},
+              "properties": {"precision": "high", "tags": ["CWE-327", "OWASP-A02:2021", "security"]}
+            },
+            {
+              "id": "example.js-debug-log",
+              "name": "example.js-debug-log",
+              "shortDescription": {"text": "Semgrep Finding: example.js-debug-log"},
+              "defaultConfiguration": {"level": "note"},
+              "properties": {"precision": "low", "tags": []}
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "example.js-cross-site-scripting",
+          "message": {"text": "Request data is written to the response without escaping (cross-site scripting)"},
+          "fingerprints": {"matchBasedId/v1": "synthetic-semgrep-fingerprint-1"},
+          "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "src/server.js", "uriBaseId": "%SRCROOT%"},
+            "region": {"startLine": 12, "startColumn": 3, "endLine": 12, "endColumn": 40,
+                       "snippet": {"text": "res.send(req.query.name);"}}}}],
+          "properties": {}
+        },
+        {
+          "ruleId": "example.py-weak-hash",
+          "message": {"text": "MD5 is a weak hash"},
+          "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "app/util.py", "uriBaseId": "%SRCROOT%"},
+            "region": {"startLine": 4, "endLine": 5}}}],
+          "properties": {}
+        },
+        {
+          "ruleId": "example.js-debug-log",
+          "message": {"text": "Debug logging left in"},
+          "locations": [{"physicalLocation": {
+            "artifactLocation": {"uri": "__tests__/server.test.js", "uriBaseId": "%SRCROOT%"},
+            "region": {"startLine": 7}}}],
+          "properties": {}
+        }
+      ]
+    }
+  ]
+}
