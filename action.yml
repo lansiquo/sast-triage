@@ -40,6 +40,7 @@ runs:
     - name: Install the scanner
       shell: bash
       run: |
+        python3 -I "$GITHUB_ACTION_PATH/check_lock.py" "$GITHUB_ACTION_PATH/requirements-cli.lock"
         python3 -I -m venv "$RUNNER_TEMP/sast-triage-venv"
         "$RUNNER_TEMP/sast-triage-venv/bin/python" -I -m pip install --quiet --disable-pip-version-check \
           --require-hashes --only-binary :all: -r "$GITHUB_ACTION_PATH/requirements-cli.lock"

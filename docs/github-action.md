@@ -46,6 +46,10 @@ hash of each of its files on PyPI. The step installs the lock with:
 pip install --require-hashes --only-binary :all: -r requirements-cli.lock
 ```
 
+- Before pip runs, the step's `check_lock.py` refuses the lock unless every requirement line is
+  `name==version`, with an optional environment marker, followed by `--hash=sha256:` values and nothing
+  else (no range, wildcard, URL, path, `-e`, `-r`, `-c` or option), so the guarantee does not depend on
+  the runner's pip version.
 - A package with no hash, a hash that does not match, a version that is not pinned with `==`, or a
   dependency the lock does not list stops the install, and the step fails before any scan.
 - `--only-binary :all:` installs wheels only, so no source package is built and no build tool is fetched.
