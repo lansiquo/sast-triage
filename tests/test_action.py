@@ -1,11 +1,15 @@
 """Run the Action's shell steps locally with real CLI results, without GitHub."""
+import hashlib
 import os
+import re
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,7 +143,7 @@ def test_install_step_runs_no_module_from_the_scanned_checkout(tmp_path):
     for directory in (workspace, runner_temp, action_path):
         directory.mkdir()
     # Nothing to install, so the real venv and pip commands run without the network.
-    (action_path / 'requirements-cli.txt').write_text('')
+    (action_path / 'requirements-cli.lock').write_text('')
     markers = tmp_path / 'markers'
     plant_modules(workspace, markers, 'venv', 'pip', 'ensurepip', 'logging', 'shutil', 'sysconfig')
 
@@ -149,6 +153,76 @@ def test_install_step_runs_no_module_from_the_scanned_checkout(tmp_path):
     assert ran(markers) == [], f'the install step ran {ran(markers)} from the scanned checkout'
     assert result.returncode == 0, result.stderr
     assert (runner_temp / 'sast-triage-venv' / 'pyvenv.cfg').is_file()
+
+
+# The Action installs only requirements-cli.lock, where every package is pinned by version and hash, so a new
+# upstream release of any of Semgrep's dependencies is not installed until the lock is updated in a reviewed change.
+def test_install_step_reads_only_the_lock_with_hashes_required_and_wheels_only():
+    words = run_scripts()['Install the scanner'].replace('\\\n', ' ').split()
+    install = words[words.index('install'):]
+    assert '--require-hashes' in install, 'without --require-hashes a lock line without a hash still installs'
+    assert install[install.index('--only-binary') + 1] == ':all:', 'an sdist would fetch unhashed build packages'
+    assert [install[i + 1] for i, word in enumerate(install) if word == '-r'] == \
+        ['"$GITHUB_ACTION_PATH/requirements-cli.lock"']
+    assert '--no-deps' not in install, 'a dependency missing from the lock must stop the install'
+
+
+def test_lock_pins_every_package_by_version_and_hash_and_satisfies_requirements_cli():
+    lock = (ROOT / 'requirements-cli.lock').read_text(encoding='utf-8').replace('\\\n', ' ')
+    pinned = {}
+    for line in filter(None, (line.split('#', 1)[0].strip() for line in lock.splitlines())):
+        requirement = Requirement(re.sub(r'\s*--hash=\S+', '', line))
+        specifiers = list(requirement.specifier)
+        assert re.search(r'--hash=sha256:[0-9a-f]{64}\b', line) and len(specifiers) == 1 \
+            and specifiers[0].operator == '==', f'{line} is not pinned by version and hash'
+        pinned[requirement.name.lower().replace('_', '-')] = specifiers[0].version
+    assert pinned['semgrep'] == '1.79.0'
+    for line in (ROOT / 'requirements-cli.txt').read_text(encoding='utf-8').splitlines():
+        if line.strip() and not line.startswith('#'):
+            requirement = Requirement(line)
+            name = requirement.name.lower().replace('_', '-')
+            assert name in pinned and requirement.specifier.contains(pinned[name]), \
+                f'{line} is not in requirements-cli.lock: regenerate it (docs/github-action.md)'
+
+
+def tiny_wheel(directory, name, *requires):
+    """A wheel of one empty module, built offline; its sha256 hash."""
+    dist = f'{name}-1.0.dist-info'
+    files = {f'{name}.py': '',
+             f'{dist}/METADATA': f'Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n'
+                                 + ''.join(f'Requires-Dist: {requirement}\n' for requirement in requires),
+             f'{dist}/WHEEL': 'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    path = directory / f'{name}-1.0-py3-none-any.whl'
+    with zipfile.ZipFile(path, 'w') as wheel:
+        for member, text in files.items():
+            wheel.writestr(member, text)
+        wheel.writestr(f'{dist}/RECORD', ''.join(f'{member},,\n' for member in [*files, f'{dist}/RECORD']))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# Every wheel is in the local index, so each refusal comes from the lock, not from a missing file.
+@pytest.mark.parametrize('lock,installed', [
+    ('alpha==1.0 --hash=sha256:{alpha}\n', True),
+    ('alpha==1.0\n', False),
+    ('alpha==1.0 --hash=sha256:{wrong}\n', False),
+    ('needs-beta==1.0 --hash=sha256:{needs_beta}\n', False),
+    ('alpha==1.0 --hash=sha256:{alpha}\nbeta>=1.0 --hash=sha256:{beta}\n', False),
+], ids=['hashed', 'no-hash', 'wrong-hash', 'dependency-not-in-lock', 'unpinned-version'])
+def test_install_step_installs_only_packages_the_lock_pins_by_version_and_hash(tmp_path, lock, installed):
+    workspace, runner_temp, action_path, index = (tmp_path / name for name in
+                                                  ('workspace', 'runner_temp', 'action', 'index'))
+    for directory in (workspace, runner_temp, action_path, index):
+        directory.mkdir()
+    hashes = {'alpha': tiny_wheel(index, 'alpha'), 'beta': tiny_wheel(index, 'beta'),
+              'needs_beta': tiny_wheel(index, 'needs_beta', 'beta'), 'wrong': '0' * 64}
+    (action_path / 'requirements-cli.lock').write_text(lock.format(**hashes))
+
+    result = run_step('Install the scanner', workspace, runner_temp, GITHUB_ACTION_PATH=str(action_path),
+                      PIP_NO_INDEX='1', PIP_FIND_LINKS=str(index))
+
+    site = next((runner_temp / 'sast-triage-venv' / 'lib').glob('python3*/site-packages'))
+    assert (result.returncode == 0) == installed, result.stderr
+    assert sorted(path.stem for path in site.glob('*.py')) == (['alpha'] if installed else []), result.stderr
 
 
 def scan_checkout(tmp_path, workspace, **variables):
