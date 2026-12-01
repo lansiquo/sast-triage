@@ -12,11 +12,11 @@ This record names the one scanner the durable-mode GitHub App service runs, its 
 Durable mode runs Semgrep 1.79.0, the version the project already pins and tests.
 
 - **Scanner:** Semgrep. `PRSEC_SCANNER_COMMAND` keeps its default, `semgrep`.
-- **Exact version:** 1.79.0, pinned as `semgrep==1.79.0` in [requirements.txt](../../requirements.txt) and [requirements-cli.txt](../../requirements-cli.txt). The command line and the GitHub Action install it, and CI runs `make check` with it on Python 3.11 to 3.14.
+- **Exact version:** 1.79.0, pinned as `semgrep==1.79.0` in [requirements.txt](../../requirements.txt) and [requirements-cli.txt](../../requirements-cli.txt). The command line installs it from `requirements-cli.txt`, the GitHub Action from `requirements-cli.lock` (hash-locked, made from `requirements-cli.txt`), and CI runs `make check` with it on Python 3.11 to 3.14.
 - **How it is installed:** with pip, from that pin unchanged: the `semgrep` package at exactly 1.79.0. No newer release, no version range and no dependency override.
 - **Where it is installed:** in the scanner image. In durable mode the worker runs the scanner only in the Docker sandbox ([ARCHITECTURE.md](../../ARCHITECTURE.md), "Execution modes"), from an image that `PRSEC_SCANNER_IMAGE` names by digest and that is never pulled at scan time. The service's own environment, installed from [deploy/requirements-service.lock](../../deploy/requirements-service.lock), has no Semgrep.
 
-[SECURITY.md](../../SECURITY.md) states where that pin stands: "`requirements.txt` and `requirements-cli.txt` pin Semgrep 1.79.0, and pip-audit reports no known vulnerabilities in either. The newest Semgrep tested, 1.182.1, pins MCP and OpenTelemetry releases with five known advisories, so it is not used."
+[SECURITY.md](../../SECURITY.md) states where that pin stands: "`requirements.txt` and `requirements-cli.txt` pin Semgrep 1.79.0. Both resolve `wcmatch` 8.5.2, which has an open advisory, GHSA-53pm-wgxf-c6qf (fixed in 11.2); Semgrep 1.79.0 requires `wcmatch~=8.3`, so it cannot be upgraded without a Semgrep change, and whether Semgrep reaches the affected code is not yet analysed. The newest Semgrep tested, 1.182.1, pins MCP and OpenTelemetry releases with five known advisories, so it is not used."
 
 No scanner image has been built. The decision says what the image must contain. It does not build or approve one.
 
@@ -88,6 +88,6 @@ These were true when written. None is evidence for the chosen scanner: the versi
 
 - `deploy/README.md`, "Install and run": the only install step reads `deploy/requirements-service.lock`, which has no Semgrep line. The section does not say how Semgrep gets into the scanner image, or which Semgrep the test run in the same block uses. Under the decision both are 1.79.0 from the existing pin.
 - `deploy/README.md`, "Dependencies": "Semgrep and the service need separate environments (OpenTelemetry conflict)". The sentence is in the bullet about 1.182.1. For 1.79.0, `requirements.txt` installs Semgrep and FastAPI into one environment, and CI runs `make check` in it. In durable mode the scanner is in its own image either way.
-- `deploy/README.md`, "Dependencies": "The developer `requirements.txt` has known advisories." `SECURITY.md` says pip-audit reports no known vulnerabilities in `requirements.txt` or `requirements-cli.txt`. The two disagree, and the decision takes its pin from those two files.
+- `deploy/README.md`, "Dependencies": "The developer `requirements.txt` has known advisories." `SECURITY.md` records one open advisory for both files, in `wcmatch` 8.5.2, which Semgrep 1.79.0 requires. The decision takes its pin from those two files.
 
 Other documents in `deploy/` repeat these points in their own words and are not listed one by one. Nothing else that was checked disagrees with the decision: `deploy/check_environment.py` and `deploy/accept_linux.py` accept or set only `PRSEC_SCANNER_COMMAND=semgrep`, `deploy/scanner-security-review.md` ends with "The user selected Semgrep; alternative-scanner evaluation is deferred.", and `ARCHITECTURE.md` requires the rootless Docker sandbox in durable mode and lists the scanner image as still open.
