@@ -38,7 +38,7 @@ flowchart TD
 | `analyzers/triage.py` | Supported source files, diff parsing, new/pre-existing labels (changed lines, then a comparison with the base version's findings), test-code detection, P1–P3 and the gate. |
 | `trusted_rules.py` | The 41 service-owned rules: 21 Python, 20 JavaScript and TypeScript. Eight follow request data to SQL queries, file paths, outgoing requests and HTML responses (Semgrep taint mode, within one function). |
 | `scan_repo.py` | Command-line scan: every supported file outside dependency, build and VCS folders (every finding new), or with `--base REF` only the files changed since that ref, labelled from a local `git diff` with the pull request rules. Exit status 1 when the gate fails, 0 when it passes, 2 on an error. |
-| `action.yml` | GitHub Action: installs `requirements-cli.txt` with the runner's Python and runs `scan_repo.py` against the pull request's base branch. |
+| `action.yml` | GitHub Action: installs `requirements-cli.lock` (hash-locked, made from `requirements-cli.txt`) with the runner's Python and runs `scan_repo.py` against the pull request's base branch. |
 | `manage_jobs.py`, `queue_maintenance.py`, `job_payload.py` | Operator tools for the durable queue (status, explicit retry, backup and restore) and its payload validators. |
 | `deploy/*.py` | Role configuration check, Linux acceptance runner, container boundary probe, scanner compatibility check, Opengrep signature check. |
 
