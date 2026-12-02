@@ -25,7 +25,8 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from analyzers.finding_store import StoreError, accept_risk, adopt_baseline, open_findings, record_run
+from analyzers.finding_store import (MAX_ACCEPT_DAYS, StoreError, accept_risk, adopt_baseline, open_findings,
+                                     record_run, revoke_risk)
 from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, _severity_floor,
                                       add_fingerprints, ascii_name, is_utf8_name, run_semgrep, summarize_findings,
                                       to_github_annotations)
@@ -636,7 +637,8 @@ def skipped_note(skipped):
 
 
 MAX_ACTOR, MAX_REASON = 100, 500   # characters in --actor and --reason
-# The options that scan, which a store action (--accept-risk, --adopt-baseline, --list-findings) does not.
+# The options that scan, which a store action (--accept-risk, --revoke-risk, --adopt-baseline, --list-findings)
+# does not.
 SCAN_OPTIONS = ('base', 'markdown', 'sarif', 'github_annotations', 'import_sarif', 'base_sarif')
 
 
@@ -718,31 +720,37 @@ def arguments(argv):
 
 
 def store_action_options(parser):
-    """The store actions (F-4.3 to F-4.5): one decision recorded, or the findings listed, without a scan."""
+    """The store actions (F-4.3 to F-4.6): one decision recorded, or the findings listed, without a scan."""
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--accept-risk', type=record_id, metavar='FINDING',
                          help='with --store, --until, --reason and --actor: accept the risk of this stored finding '
                               'until the date, instead of scanning')
+    actions.add_argument('--revoke-risk', type=record_id, metavar='FINDING',
+                         help='with --store, --reason and --actor: end every active accepted risk of this stored '
+                              'finding, instead of scanning')
     actions.add_argument('--adopt-baseline', type=record_id, metavar='RUN',
                          help='with --store and --actor: adopt this complete run as the baseline of full scans, '
                               'instead of scanning')
     actions.add_argument('--list-findings', action='store_true',
                          help="with --store: list the open findings with their age and due time, instead of scanning")
     parser.add_argument('--until', type=expiry, metavar='DATE',
-                        help='with --accept-risk: the record expires at the start of this day (YYYY-MM-DD, UTC)')
-    parser.add_argument('--reason', metavar='TEXT', help=f'with --accept-risk: why (at most {MAX_REASON} characters)')
-    parser.add_argument('--actor', metavar='NAME',
-                        help=f'with --accept-risk or --adopt-baseline: who decides (at most {MAX_ACTOR} characters)')
+                        help='with --accept-risk: the record expires at the start of this day (YYYY-MM-DD, UTC), '
+                             f'at most {MAX_ACCEPT_DAYS} days after now')
+    parser.add_argument('--reason', metavar='TEXT',
+                        help=f'with --accept-risk or --revoke-risk: why (at most {MAX_REASON} characters)')
+    parser.add_argument('--actor', metavar='NAME', help='with --accept-risk, --revoke-risk or --adopt-baseline: '
+                                                         f'who decides (at most {MAX_ACTOR} characters)')
 
 
 def store_action_usage(parser, args):
-    """Usage errors of the store actions (F-4.3 to F-4.5), which record a decision or list findings without a scan."""
+    """Usage errors of the store actions (F-4.3 to F-4.6), which record a decision or list findings without a scan."""
     def flag(name):
         return '--' + name.replace('_', '-')
 
-    args.action = next((name for name in ('accept_risk', 'adopt_baseline', 'list_findings') if getattr(args, name)),
-                       None)
-    needs = {'until': ('accept_risk',), 'reason': ('accept_risk',), 'actor': ('accept_risk', 'adopt_baseline')}
+    args.action = next((name for name in ('accept_risk', 'revoke_risk', 'adopt_baseline', 'list_findings')
+                        if getattr(args, name)), None)
+    needs = {'until': ('accept_risk',), 'reason': ('accept_risk', 'revoke_risk'),
+             'actor': ('accept_risk', 'revoke_risk', 'adopt_baseline')}
     for option, actions in needs.items():
         if args.action in actions and getattr(args, option) is None:
             parser.error(f'{flag(args.action)} needs {flag(option)}')
@@ -996,12 +1004,18 @@ def decided(result, baseline, decided_findings):
 
 
 def store_action(args):
-    """--accept-risk, --adopt-baseline or --list-findings: one change to the store, or a listing, without a scan."""
+    """--accept-risk, --revoke-risk, --adopt-baseline or --list-findings: one change to the store, or a listing,
+    without a scan."""
     try:
         if args.action == 'accept_risk':
             record = accept_risk(args.store, args.repository, args.accept_risk, args.actor, args.reason, args.until)
             print(f"store: record {record['record']}: the risk of finding {record['finding']} is accepted until "
                   f"{record['expires_at']}, in runs of its scope.")
+        elif args.action == 'revoke_risk':
+            revoked = revoke_risk(args.store, args.repository, args.revoke_risk, args.actor, args.reason)
+            records = ', '.join(map(str, revoked['records']))
+            print(f"store: record{'s' if len(revoked['records']) > 1 else ''} {records} revoked: the risk of finding "
+                  f"{revoked['finding']} is no longer accepted.")
         elif args.action == 'adopt_baseline':
             adopted = adopt_baseline(args.store, args.repository, args.adopt_baseline, store_scope(args), args.actor)
             print(f"store: run {adopted['run']} ({adopted['findings']} findings) is the baseline of full scans "

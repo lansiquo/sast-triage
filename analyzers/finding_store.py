@@ -4,8 +4,9 @@ Decision 0004 (docs/decisions/0004-finding-datastore.md) sets the store and the 
 are the same finding when their repository, path, tool, rule id, fingerprint and occurrence are equal.
 A finding is first seen by one run, stays open while runs see it, is marked fixed only by a complete run
 of the same scope that does not see it, and is reintroduced when a later run sees it again.
-A team can accept a finding's risk until an expiry (F-4.3), adopt a complete run as the baseline of its
-scope (F-4.4), and list each open finding's age and due time (F-4.5). Every time comes from utc_now().
+A team can accept a finding's risk until an expiry at most 365 days away (F-4.3, F-4.6), revoke it early (F-4.6),
+adopt a complete run as the baseline of its scope (F-4.4), and list each open finding's age and due time (F-4.5).
+Every time comes from utc_now().
 Only Python's built-in sqlite3 is used. Every change is one transaction: on any error nothing is written.
 """
 from __future__ import annotations
@@ -20,13 +21,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 LOCK_TIMEOUT = 5.0   # seconds to wait for another process that is writing the store
 NO_TOOL = ''         # sast-triage's own scan sets no tool; SQLite never matches NULL in a unique key
 STAMP = '%Y-%m-%dT%H:%M:%SZ'   # every stored time: UTC, to the second, so text order is time order
 # Days from a finding's first-seen time to its due time, by priority (F-4.5). docs/store.md shows this table.
 # A finding with no priority gets the shortest deadline; unknown stored priorities are refused.
 DEADLINE_DAYS = {'P1': 7, 'P2': 30, 'P3': 90}
+MAX_ACCEPT_DAYS = 365   # an accepted risk expires at most this many days after it is accepted (F-4.6)
+# An accepted-risk record decides while it has neither expired nor been revoked; the parameter is now.
+ACTIVE_RISK = 'expires_at > ? AND revoked_at IS NULL'
 
 # Each schema version's forward migration, applied in order from the store's PRAGMA user_version.
 MIGRATIONS = {
@@ -96,6 +100,12 @@ MIGRATIONS = {
         # A count of zero cannot prove that a run kept its finding list.
         'ALTER TABLE runs ADD COLUMN recorded_schema INTEGER NOT NULL DEFAULT 1',
     ),
+    4: (
+        # Who revoked an accepted risk, when and why (F-4.6). Records accepted before are not revoked.
+        'ALTER TABLE accepted_risks ADD COLUMN revoked_at TEXT',
+        'ALTER TABLE accepted_risks ADD COLUMN revoked_by TEXT',
+        'ALTER TABLE accepted_risks ADD COLUMN revoked_reason TEXT',
+    ),
 }
 
 # Supported persisted values. SQLite affinity and constraints alone do not validate this contract.
@@ -113,6 +123,9 @@ STORED_COLUMNS = {
                            accepted_at='time', expires_at='time'),
     'baselines': dict(id='positive', repository='text', scope='text', run_id='positive', actor='text', adopted_at='time'),
 }
+# The columns a later schema version added to a table, which a store at an older version does not have yet.
+ADDED_COLUMNS = {3: ('runs', dict(recorded_schema='schema')),
+                 4: ('accepted_risks', dict(revoked_at='time?', revoked_by='text?', revoked_reason='text?'))}
 STORED_CHOICES = {'boolean': (0, 1), 'status': ('open', 'fixed'), 'event': ('first_seen', 'fixed', 'reintroduced'),
                   'severity': ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL'), 'priority': tuple(DEADLINE_DAYS),
                   'schema': tuple(MIGRATIONS)}
@@ -288,8 +301,9 @@ def _read_store(db: sqlite3.Connection) -> None:
             if version == 1 and table in ('run_findings', 'accepted_risks', 'baselines'):
                 continue
             fields = dict(fields)
-            if table == 'runs' and version >= 3:
-                fields['recorded_schema'] = 'schema'
+            for since, (added_to, added) in ADDED_COLUMNS.items():
+                if added_to == table and version >= since:
+                    fields.update(added)
             for row in db.execute(f'SELECT {", ".join(fields)} FROM {table}'):
                 if not all(_stored_value(value, kind) for value, kind in zip(row, fields.values())):
                     raise ValueError('invalid stored value')
@@ -315,6 +329,9 @@ def _read_store(db: sqlite3.Connection) -> None:
         if version >= 3 and db.execute('SELECT 1 FROM runs r WHERE recorded_schema >= 2 AND findings != '
                                        '(SELECT count(*) FROM run_findings WHERE run_id = r.id)').fetchone():
             raise ValueError('inconsistent finding count')
+        if version >= 4 and db.execute('SELECT 1 FROM accepted_risks WHERE (revoked_at IS NULL) + (revoked_by IS NULL) '
+                                       '+ (revoked_reason IS NULL) NOT IN (0, 3) OR revoked_at >= expires_at').fetchone():
+            raise ValueError('invalid revocation')
     except (sqlite3.Error, ValueError, TypeError, OverflowError):
         raise sqlite3.DatabaseError('unreadable stored data') from None
 
@@ -386,12 +403,15 @@ def accept_risk(store: str, repository: str, finding: int, actor: str, reason: s
     """Record that `actor` accepts the risk of open finding `finding` of `repository`, for `reason`, until `expires`.
 
     The record is kept for the finding's identity and the scope of the run that saw it last: it suppresses the
-    finding only in runs of that scope, and only before `expires`. Returns the record. Raises StoreError, having
-    written nothing, when the finding is not an open finding of `repository` or `expires` is not after now.
+    finding only in runs of that scope, and only before `expires` or its revocation. Returns the record. Raises
+    StoreError, having written nothing, when the finding is not an open finding of `repository` or `expires` is not
+    after now or is more than MAX_ACCEPT_DAYS after now.
     """
     accepted_at, expires_at = stamp(now or utc_now()), stamp(expires)
     if expires_at <= accepted_at:
         raise StoreError(f'the expiry {expires_at} is not after now ({accepted_at})')
+    if parsed(expires_at) - parsed(accepted_at) > timedelta(days=MAX_ACCEPT_DAYS):
+        raise StoreError(f'the expiry {expires_at} is more than {MAX_ACCEPT_DAYS} days after now ({accepted_at})')
     with _transaction(store, accepted_at) as db:
         row = db.execute("SELECT scope FROM findings WHERE id = ? AND repository = ? AND status = 'open'",
                          (finding, repository)).fetchone()
@@ -402,6 +422,27 @@ def accept_risk(store: str, repository: str, finding: int, actor: str, reason: s
                                                           expires_at)).lastrowid
     return {'record': record, 'finding': finding, 'scope': row[0], 'actor': actor, 'reason': reason,
             'accepted_at': accepted_at, 'expires_at': expires_at}
+
+
+def revoke_risk(store: str, repository: str, finding: int, actor: str, reason: str,
+                now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Record that `actor` ends, for `reason`, every active accepted risk of stored finding `finding` (F-4.6).
+
+    Each record ended is kept, unchanged except that it also records who revoked it, when and why, and decides
+    nothing after. Returns the revocation with the ended records' ids. Raises StoreError, having written nothing,
+    when the finding is not a finding of `repository` or has no active accepted risk.
+    """
+    revoked_at = stamp(now or utc_now())
+    with _transaction(store, revoked_at) as db:
+        if db.execute('SELECT 1 FROM findings WHERE id = ? AND repository = ?', (finding, repository)).fetchone() is None:
+            raise StoreError(f'finding {finding} is not a finding of this repository')
+        records = [row[0] for row in db.execute(f'SELECT id FROM accepted_risks WHERE finding_id = ? AND {ACTIVE_RISK} '
+                                                'ORDER BY id', (finding, revoked_at))]
+        if not records:
+            raise StoreError(f'finding {finding} has no active accepted risk')
+        db.execute(f'UPDATE accepted_risks SET revoked_at = ?, revoked_by = ?, revoked_reason = ? WHERE finding_id = ? '
+                   f'AND {ACTIVE_RISK}', (revoked_at, actor, reason, finding, revoked_at))
+    return {'finding': finding, 'records': records, 'actor': actor, 'reason': reason, 'revoked_at': revoked_at}
 
 
 def adopt_baseline(store: str, repository: str, run: int, scope: str, actor: str,
@@ -436,8 +477,8 @@ def decisions(store: str, repository: str, scope: str, complete: bool, findings:
 
     The baseline (the latest adopted run of `scope`) applies only to a complete run. Returns the baseline run
     (or None) and (finding, decision) pairs, where the decision holds `accepted_risk` (the active record with
-    the latest expiry) and/or `baseline_run` (when the baseline run saw the finding). Expired records decide
-    nothing. An accepted risk decides a finding only when every finding of the run with the same path, tool,
+    the latest expiry) and/or `baseline_run` (when the baseline run saw the finding). Expired and revoked records
+    decide nothing. An accepted risk decides a finding only when every finding of the run with the same path, tool,
     rule id and fingerprint has one: occurrences are numbered in line order, so an added copy of an accepted
     finding could otherwise take its number. Raises StoreError when the store can't be used.
     """
@@ -455,7 +496,7 @@ def _decide(db, repository, scope, complete, findings, when):
                          'AND fingerprint = ? AND occurrence = ?', (repository, *key)).fetchone()
         risk = row and db.execute(
             'SELECT actor, reason, accepted_at, expires_at FROM accepted_risks WHERE finding_id = ? AND scope = ? '
-            'AND expires_at > ? ORDER BY expires_at DESC, id DESC LIMIT 1', (row[0], scope, when)).fetchone()
+            f'AND {ACTIVE_RISK} ORDER BY expires_at DESC, id DESC LIMIT 1', (row[0], scope, when)).fetchone()
         risks[key] = dict(zip(('actor', 'reason', 'accepted_at', 'expires_at'), risk)) if risk else None
         in_baseline = row and baseline and db.execute(
             'SELECT 1 FROM run_findings WHERE run_id = ? AND finding_id = ?', (baseline[0], row[0])).fetchone()
@@ -479,7 +520,7 @@ def open_findings(store: str, repository: str, now: Optional[datetime] = None) -
         rows = db.execute(
             'SELECT f.id, f.path, f.tool, f.rule_id, f.occurrence, f.priority, f.severity, f.start_line, '
             'r.recorded_at, (SELECT a.expires_at FROM accepted_risks a WHERE a.finding_id = f.id AND a.scope = f.scope '
-            'AND a.expires_at > ? ORDER BY a.expires_at DESC LIMIT 1) FROM findings f JOIN runs r '
+            f'AND a.{ACTIVE_RISK} ORDER BY a.expires_at DESC LIMIT 1) FROM findings f JOIN runs r '
             "ON r.id = f.first_seen_run WHERE f.repository = ? AND f.status = 'open' ORDER BY f.id",
             (when, repository)).fetchall()
     listed = []

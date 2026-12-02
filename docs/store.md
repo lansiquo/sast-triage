@@ -3,8 +3,9 @@
 `--store FILE --repository NAME` records each command-line run, and the lifecycle of each finding it
 reports, in the SQLite file `FILE`. A finding is first seen, then fixed when a complete run no longer
 sees it, then reintroduced if a later run sees it again. A team can also
-[accept a finding's risk until a date](#accepted-risk), [adopt a run as the baseline](#baseline) of full
-scans, and [list each open finding's age and due time](#age-and-due-time). The store follows
+[accept a finding's risk for at most 365 days](#accepted-risk), [revoke it early](#revoke-an-accepted-risk),
+[adopt a run as the baseline](#baseline) of full scans, and
+[list each open finding's age and due time](#age-and-due-time). The store follows
 [decision 0004](decisions/0004-finding-datastore.md): SQLite on the one host, with its stable finding
 identity. It uses Python's built-in `sqlite3` module and adds no dependency.
 
@@ -78,8 +79,8 @@ row per run that changed it.
 
 ## Decisions without a scan
 
-`--accept-risk`, `--adopt-baseline` and `--list-findings` each need `--store` and `--repository`, and
-`DIRECTORY` at the top of the git work tree, which they do not scan. They take no scan option (`--base`,
+`--accept-risk`, `--revoke-risk`, `--adopt-baseline` and `--list-findings` each need `--store` and
+`--repository`, and `DIRECTORY` at the top of the git work tree, which they do not scan. They take no scan option (`--base`,
 `--markdown`, `--sarif`, `--github-annotations`, `--import-sarif`, `--base-sarif`; `--json` only with
 `--list-findings`), use an existing store only, and exit 0 when done or 2 with nothing written. Every
 time the store writes or compares is UTC, from one clock (`utc_now()` in `analyzers/finding_store.py`).
@@ -96,7 +97,10 @@ scan_repo.py . --store findings.db --repository acme/web \
   expiry.
 - The record keeps who accepted it (`--actor`, at most 100 characters), why (`--reason`, at most 500
   characters), when, and its expiry: the start of the `--until` day, 00:00 UTC. The date is written as
-  `YYYY-MM-DD` and must be after now.
+  `YYYY-MM-DD` and must be after now and at most 365 days after now: with the clock at
+  `2026-12-02T00:00:00Z`, `--until 2027-12-02` is recorded and `--until 2027-12-03` exits with status 2
+  and writes nothing. The limit is `MAX_ACCEPT_DAYS` in `analyzers/finding_store.py`. A record written
+  before this limit keeps its expiry; revoke it to end it.
 - While the record is active, a run of the same scope reports the finding as pre-existing, with
   `accepted_risk` (`actor`, `reason`, `accepted_at`, `expires_at`) in `--json` and
   `(accepted risk until ...)` on its report line, so it no longer fails the gate. It is still listed
@@ -114,7 +118,27 @@ scan_repo.py . --store findings.db --repository acme/web \
 - A `nosemgrep` comment in the scanned code creates no record: the scan ignores such comments, so the
   finding is reported and gates as before.
 - A finding with more than one active record uses the one that expires last. A record can't be
-  changed or removed; a new record can extend it.
+  changed or removed; a new record can extend it, and `--revoke-risk` ends it.
+
+### Revoke an accepted risk
+
+```bash
+scan_repo.py . --store findings.db --repository acme/web \
+  --revoke-risk 12 --reason "The endpoint is public now" --actor dave
+```
+
+- `--revoke-risk FINDING --reason TEXT --actor NAME` ends every active accepted risk of stored finding
+  `FINDING`, in every scope, and prints `store: record 3 revoked: the risk of finding 12 is no longer
+  accepted.` `--reason` and `--actor` follow the rules of `--accept-risk`.
+- Each revoked record is kept for audit, unchanged except that it also records who revoked it
+  (`revoked_by`), when (`revoked_at`, from the same clock) and why (`revoked_reason`).
+- The next run of the same scope treats the finding exactly as if it never had an accepted risk: the
+  same output and exit status, no `accepted_risk`, and no accepted-risk date in `--list-findings`. A
+  revoked new P1 fails the gate again. A finding the adopted baseline saw stays pre-existing, with
+  `baseline_run`.
+- A finding that is not a stored finding of the repository, or has no active accepted risk (never
+  accepted, expired or already revoked), is refused with exit status 2 and the store unchanged.
+- A later `--accept-risk` records a new record, which is active until it expires or is revoked.
 
 ### Baseline
 
@@ -173,7 +197,7 @@ With `--json`, each finding has `id`, `path`, `tool`, `rule_id`, `occurrence`, `
 ## Failures
 
 Each of these exits with status 2 and
-`error: cannot record the run in the store FILE, no result issued.` (for `--accept-risk`,
+`error: cannot record the run in the store FILE, no result issued.` (for `--accept-risk`, `--revoke-risk`,
 `--adopt-baseline` and `--list-findings`: `error: the store FILE is unchanged:`), followed by the reason on the
 same line, with no traceback. The store's bytes are unchanged, no run is recorded, and no report,
 `--markdown` file or `--sarif` file is written:
@@ -185,15 +209,19 @@ same line, with no traceback. The store's bytes are unchanged, no run is recorde
   sast-triage supports;
 - unreadable stored data: missing columns or referenced rows, missing required values, wrong types,
   noncanonical or impossible UTC timestamps, dates whose due time would overflow, unknown status,
-  priority or severity strings, invalid numeric ranges, reversed line ranges or invalid expiry order.
+  priority or severity strings, invalid numeric ranges, reversed line ranges, invalid expiry order, or a
+  revocation without all of who, when and why, or at or after its record's expiry.
   All commands validate stored data before any migration or write and use the same
   `cannot use this store: unreadable stored data` reason. Optional NULL metadata remains supported;
 - a store another process is writing for more than 5 seconds (locked);
 - a store that can't be created or opened, such as one in a missing folder or a folder's name. No new
-  file is left behind. `--accept-risk`, `--adopt-baseline` and `--list-findings` never create a store.
+  file is left behind. `--accept-risk`, `--revoke-risk`, `--adopt-baseline` and `--list-findings` never
+  create a store.
 
-`--accept-risk` and `--adopt-baseline` also exit with status 2 and write nothing when the finding is
-not an open finding of the repository, the expiry is not after now, or the run can't be a baseline.
+`--accept-risk`, `--revoke-risk` and `--adopt-baseline` also exit with status 2 and write nothing when
+the finding is not an open finding of the repository (for `--revoke-risk`: not a finding of the
+repository, or one with no active accepted risk), the expiry is not after now or is more than 365 days
+after now, or the run can't be a baseline.
 A date that is not a real `YYYY-MM-DD` date, a finding or run number that is not a plain number, and
 an `--actor` or `--reason` that is blank, too long, or has a control, format or line-ending character
 (such as a terminal escape) are usage errors, with exit status 2. Printed paths and names replace
@@ -207,13 +235,14 @@ Paths and rule IDs are stored in full, however long.
 
 ## Schema
 
-The schema version is SQLite's `PRAGMA user_version`, now 3. Each forward migration runs in order from
+The schema version is SQLite's `PRAGMA user_version`, now 4. Each forward migration runs in order from
 the store's version, in the same transaction as the run or decision, and is recorded in
-`schema_migrations` with the time it was applied. Stores of versions 1 and 2 migrate forward on first
-use, preserving their history. Version 3 adds `runs.recorded_schema`: old runs default to 1, and
+`schema_migrations` with the time it was applied. Stores of versions 1 to 3 migrate forward on first
+use, preserving their history; a command that is refused writes nothing, not even the migration. Version 3 adds `runs.recorded_schema`: old runs default to 1, and
 existing version-2 runs with stored finding membership are marked 2. New runs record their schema
 version directly. Empty old runs remain unproven, including when migration and recording share a
-timestamp or the clock moves backwards.
+timestamp or the clock moves backwards. Version 4 adds `revoked_at`, `revoked_by` and `revoked_reason`
+to `accepted_risks`; records accepted before are not revoked.
 
 | Table | Holds |
 |---|---|
@@ -222,5 +251,5 @@ timestamp or the clock moves backwards.
 | `findings` | `id`, the identity (`repository`, `path`, `tool`, `rule_id`, `fingerprint`, `occurrence`, unique together), `status` (`open` or `fixed`), `scope` of the run that saw it last, `first_seen_run`, `last_seen_run`, and the latest `severity`, `priority`, `cwe`, `start_line`, `end_line` |
 | `finding_events` | `finding_id`, `run_id`, `event` (`first_seen`, `fixed` or `reintroduced`) |
 | `run_findings` | `run_id`, `finding_id`: each finding a run saw (version 2) |
-| `accepted_risks` | `id`, `finding_id`, `scope`, `actor`, `reason`, `accepted_at`, `expires_at` (after `accepted_at`) (version 2) |
+| `accepted_risks` | `id`, `finding_id`, `scope`, `actor`, `reason`, `accepted_at`, `expires_at` (after `accepted_at`) (version 2); `revoked_at` (before `expires_at`), `revoked_by`, `revoked_reason`, all empty or all set (version 4) |
 | `baselines` | `id`, `repository`, `scope`, `run_id`, `actor`, `adopted_at` (version 2) |

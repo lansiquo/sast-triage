@@ -1,4 +1,4 @@
-"""The finding store (F-4.1 to F-4.5): runs, finding lifecycles, accepted risks, baselines and deadlines in SQLite,
+"""The finding store (F-4.1 to F-4.6): runs, finding lifecycles, accepted risks, baselines and deadlines in SQLite,
 keyed on decision 0004's identity."""
 import json
 import os
@@ -14,8 +14,8 @@ import pytest
 
 import scan_repo
 from analyzers import finding_store
-from analyzers.finding_store import (DEADLINE_DAYS, SCHEMA_VERSION, StoreError, accept_risk, adopt_baseline,
-                                     decisions, open_findings, record_run, stamp)
+from analyzers.finding_store import (DEADLINE_DAYS, MAX_ACCEPT_DAYS, SCHEMA_VERSION, StoreError, accept_risk,
+                                     adopt_baseline, decisions, open_findings, record_run, revoke_risk, stamp)
 
 SCOPE = 'scan, rules test'
 DAY = [datetime(2026, 12, day, tzinfo=timezone.utc) for day in range(1, 10)]
@@ -160,10 +160,9 @@ def test_a_fixed_finding_seen_again_is_reintroduced_and_keeps_first_seen(tmp_pat
 def test_a_new_store_records_its_schema_version_and_migration(tmp_path):
     store = tmp_path / 'findings.db'
     record_run(str(store), 'acme/web', SCOPE, True, [], now=DAY[1])
-    assert rows(str(store), 'PRAGMA user_version') == [(SCHEMA_VERSION,)] == [(3,)]
-    assert rows(str(store), 'SELECT version, applied_at FROM schema_migrations') == [(1, '2026-12-02T00:00:00Z'),
-                                                                                      (2, '2026-12-02T00:00:00Z'),
-                                                                                      (3, '2026-12-02T00:00:00Z')]
+    assert rows(str(store), 'PRAGMA user_version') == [(SCHEMA_VERSION,)] == [(4,)]
+    assert rows(str(store), 'SELECT version, applied_at FROM schema_migrations') == [
+        (version, '2026-12-02T00:00:00Z') for version in (1, 2, 3, 4)]
     columns = {table: [row[1] for row in rows(str(store), f'PRAGMA table_info({table})')]
                for table in ('schema_migrations', 'runs', 'findings', 'finding_events', 'run_findings',
                              'accepted_risks', 'baselines')}
@@ -175,7 +174,8 @@ def test_a_new_store_records_its_schema_version_and_migration(tmp_path):
                      'first_seen_run', 'last_seen_run', 'severity', 'priority', 'cwe', 'start_line', 'end_line'],
         'finding_events': ['finding_id', 'run_id', 'event'],
         'run_findings': ['run_id', 'finding_id'],
-        'accepted_risks': ['id', 'finding_id', 'scope', 'actor', 'reason', 'accepted_at', 'expires_at'],
+        'accepted_risks': ['id', 'finding_id', 'scope', 'actor', 'reason', 'accepted_at', 'expires_at', 'revoked_at',
+                           'revoked_by', 'revoked_reason'],
         'baselines': ['id', 'repository', 'scope', 'run_id', 'actor', 'adopted_at']}
     assert store.stat().st_mode & 0o777 == 0o600
 
@@ -383,6 +383,13 @@ def accepting(finding='1', until='2026-12-05', reason='Admin-only path; fix plan
             *(part for option, value in values.items() if value is not None for part in (option, value))]
 
 
+def revoking(finding='1', reason='The endpoint is public now', actor='dave'):
+    """--revoke-risk arguments; a value of None leaves its option out."""
+    values = {'--revoke-risk': finding, '--reason': reason, '--actor': actor}
+    return ['--store', 'x.db', '--repository', 'acme/web',
+            *(part for option, value in values.items() if value is not None for part in (option, value))]
+
+
 @pytest.mark.parametrize('arguments, message', [
     (['--store', 'x.db'], '--store and --repository are used together'),
     (['--repository', 'acme/web'], '--store and --repository are used together'),
@@ -414,6 +421,23 @@ def accepting(finding='1', until='2026-12-05', reason='Admin-only path; fix plan
         ['--base', 'HEAD'], ['--json'], ['--markdown', 's.md'], ['--sarif', 's.sarif'], ['--github-annotations'],
         ['--import-sarif', 'r.sarif'])),
     (['--store', 'x.db', '--repository', 'w', '--list-findings', '--sarif', 's.sarif'], '--list-findings does not scan'),
+    # F-4.6: --revoke-risk follows the --actor and --reason rules of --accept-risk, and is one store action of four.
+    *((revoking(reason=reason), '--reason needs a text of at most 500 characters, without control characters')
+      for reason in ('x' * 501, 'x' * 100_000, '', '   ', '\x1b[31mred', 'line\n::error::x', 'a\u2028b', '\u202eevil',
+                     'nul\x00', 'tab\there')),
+    *((revoking(actor=actor), '--actor needs a name of at most 100 characters, without control characters')
+      for actor in ('x' * 101, 'x' * 100_000, '', '\x1b]0;title\x07', 'bob\r', '\x9b2J')),
+    *((revoking(finding=number), 'not a finding or run number')
+      for number in ('0', '-1', '01', '\u0663', '1e3', '9' * 19, ' 1', '1\x1b[2J', '')),
+    (revoking(reason=None), '--revoke-risk needs --reason'),
+    (revoking(actor=None), '--revoke-risk needs --actor'),
+    (revoking() + ['--until', '2027-01-01'], '--until is used only with --accept-risk'),
+    (revoking()[2:], '--revoke-risk needs --store and --repository'),
+    *((revoking() + extra, 'not allowed with argument') for extra in (
+        ['--accept-risk', '1', '--until', '2027-01-01'], ['--adopt-baseline', '1'], ['--list-findings'])),
+    *((revoking() + extra, '--revoke-risk does not scan') for extra in (
+        ['--base', 'HEAD'], ['--json'], ['--markdown', 's.md'], ['--sarif', 's.sarif'], ['--github-annotations'],
+        ['--import-sarif', 'r.sarif'])),
 ])
 def test_store_usage_errors_exit_2(tmp_path, capsys, arguments, message):
     root = work_tree(tmp_path / 'repo', {'app.py': 'x = 1'})
@@ -577,6 +601,15 @@ def test_an_added_copy_of_an_accepted_finding_is_never_suppressed(tmp_path, cloc
     (accepting(finding='9'), 'finding 9 is not an open finding of this repository'),
     (accepting(finding='2'), 'finding 2 is not an open finding of this repository'),     # fixed
     (accepting(finding='3'), 'finding 3 is not an open finding of this repository'),     # another repository's
+    # F-4.6: an expiry more than 365 days after the accept time is refused.
+    (accepting(until='2027-12-03'), 'the expiry 2027-12-03T00:00:00Z is more than 365 days after now '
+                                    '(2026-12-02T00:00:00Z)'),
+    (accepting(until='9999-12-31'), 'the expiry 9999-12-31T00:00:00Z is more than 365 days after now'),
+    (revoking(finding='9'), 'finding 9 is not a finding of this repository'),            # unknown
+    (revoking(finding='999999999999999999'), 'finding 999999999999999999 is not a finding of this repository'),
+    (revoking(finding='3'), 'finding 3 is not a finding of this repository'),            # another repository's
+    (revoking(finding='1'), 'finding 1 has no active accepted risk'),                    # never accepted
+    (revoking(finding='2'), 'finding 2 has no active accepted risk'),                    # fixed, never accepted
     (['--adopt-baseline', '9', '--actor', 'bob'], 'run 9 is not a run of this repository'),
     (['--adopt-baseline', '2', '--actor', 'bob'], 'run 2 is not a run of this repository'),
 ])
@@ -605,7 +638,7 @@ def test_a_reason_and_actor_at_their_limits_are_kept_in_full(tmp_path, clock, ca
 
 
 STORE_ACTIONS = [accepting()[4:], ['--adopt-baseline', '1', '--actor', 'bob'], ['--list-findings'],
-                 ['--list-findings', '--json']]
+                 ['--list-findings', '--json'], revoking()[4:]]
 
 # The persisted input contract, independent of SQLite's affinity and optional constraints.
 STORED_COLUMNS = {
@@ -619,7 +652,8 @@ STORED_COLUMNS = {
     'finding_events': dict(finding_id='positive', run_id='positive', event='event'),
     'run_findings': dict(run_id='positive', finding_id='positive'),
     'accepted_risks': dict(id='positive', finding_id='positive', scope='text', actor='text', reason='text',
-                           accepted_at='time', expires_at='time'),
+                           accepted_at='time', expires_at='time', revoked_at='time?', revoked_by='text?',
+                           revoked_reason='text?'),
     'baselines': dict(id='positive', repository='text', scope='text', run_id='positive', actor='text', adopted_at='time'),
 }
 
@@ -638,11 +672,11 @@ def stored_corruptions():
                 cases += [('negative', -1), ('fraction', 1.5), ('overflow', 1e100), ('unknown', 'unknown')]
             if kind.startswith('positive'):
                 cases.append(('zero', 0))
-            if kind in ('status', 'event', 'severity?', 'priority?', 'digest', 'time', 'schema'):
+            if kind in ('status', 'event', 'severity?', 'priority?', 'digest', 'time', 'time?', 'schema'):
                 cases.append(('unknown', 'unknown'))
             if kind == 'boolean':
                 cases.append(('two', 2))
-            if kind == 'time':
+            if kind.rstrip('?') == 'time':
                 cases += [('not-padded', '2026-1-1T00:00:00Z'), ('not-a-date', '2026-02-30T00:00:00Z')]
                 if table == 'runs':
                     cases.append(('overflow-date', '9999-12-31T23:59:59Z'))
@@ -657,6 +691,14 @@ def stored_corruptions():
         ('wrong-count', 'UPDATE runs SET findings = 0'),
         ('reversed-expiry', "UPDATE accepted_risks SET expires_at = '2026-12-01T00:00:00Z'"),
         ('equal-expiry', "UPDATE accepted_risks SET expires_at = accepted_at"),
+        # F-4.6: a revocation has all three of who, when and why, and ends a record before its expiry.
+        ('revocation-without-actor', 'UPDATE accepted_risks SET revoked_by = NULL WHERE revoked_at IS NOT NULL'),
+        ('revocation-without-reason', 'UPDATE accepted_risks SET revoked_reason = NULL WHERE revoked_at IS NOT NULL'),
+        ('revocation-without-time', "UPDATE accepted_risks SET revoked_by = 'x', revoked_reason = 'y' "
+                                    'WHERE revoked_at IS NULL'),
+        ('revoked-at-expiry', 'UPDATE accepted_risks SET revoked_at = expires_at WHERE revoked_at IS NOT NULL'),
+        ('revoked-after-expiry', "UPDATE accepted_risks SET revoked_at = '2030-01-01T00:00:00Z' "
+                                 'WHERE revoked_at IS NOT NULL'),
         ('combined-unknown', "UPDATE findings SET priority = 'P9', severity = NULL, start_line = 0; "
                               "UPDATE runs SET recorded_at = 'unknown', unidentified = -1"),
         ('combined-blank', "UPDATE findings SET priority = '', status = ' '; UPDATE runs SET recorded_at = ''"),
@@ -690,6 +732,8 @@ def test_malformed_stored_values_refuse_every_command(tmp_path, clock, capsys, m
     store = tmp_path / 'findings.db'
     scope = f'{scan_repo.SCAN_SCOPE}, severity floor none'
     record_run(str(store), 'acme/web', scope, True, [finding()], now=DAY[0])
+    accept_risk(str(store), 'acme/web', 1, 'alice', 'reason', DAY[8], now=DAY[1])
+    revoke_risk(str(store), 'acme/web', 1, 'dave', 'ended', now=DAY[1])     # a revoked record, then an active one
     accept_risk(str(store), 'acme/web', 1, 'alice', 'reason', DAY[8], now=DAY[1])
     adopt_baseline(str(store), 'acme/web', 1, scope, 'bob', now=DAY[1])
     damage_column(store, table, column, damage, value)
@@ -865,9 +909,10 @@ def test_a_store_written_by_schema_version_1_code_migrates_forward(tmp_path):
         adopt_baseline(str(store), 'acme/web', 2, SCOPE, 'bob', now=DAY[2])
     assert rows(str(store), 'PRAGMA user_version') == [(1,)]
     accept_risk(str(store), 'acme/web', 2, 'alice', 'reason', DAY[8], now=DAY[2])
-    assert rows(str(store), 'PRAGMA user_version') == [(3,)]
+    assert rows(str(store), 'PRAGMA user_version') == [(4,)]
     assert rows(str(store), 'SELECT version, applied_at FROM schema_migrations') == [
-        (1, '2026-12-01T00:00:00Z'), (2, '2026-12-03T00:00:00Z'), (3, '2026-12-03T00:00:00Z')]
+        (1, '2026-12-01T00:00:00Z'), (2, '2026-12-03T00:00:00Z'), (3, '2026-12-03T00:00:00Z'),
+        (4, '2026-12-03T00:00:00Z')]
     assert {table: [row[:len(history[table][0])] for row in rows(str(store), f'SELECT * FROM {table}')]
             for table in history} == history
     lib = finding('lib.py', 'py-dangerous-eval', priority='P2')
@@ -923,7 +968,9 @@ def test_version_2_provenance_and_new_empty_baselines(tmp_path, count, when):
     record_run(store, 'acme/web', SCOPE, True, [finding()] if count else [], now=DAY[0])
     with closing(sqlite3.connect(store)) as db:
         db.execute('ALTER TABLE runs DROP COLUMN recorded_schema')
-        db.execute('DELETE FROM schema_migrations WHERE version = 3')
+        for column in ('revoked_at', 'revoked_by', 'revoked_reason'):                  # schema version 4 (F-4.6)
+            db.execute(f'ALTER TABLE accepted_risks DROP COLUMN {column}')
+        db.execute('DELETE FROM schema_migrations WHERE version >= 3')
         db.execute('PRAGMA user_version = 2')
         db.commit()
     before = Path(store).read_bytes()
@@ -968,3 +1015,193 @@ def test_programming_errors_are_not_disguised_as_store_errors(tmp_path, monkeypa
     with pytest.raises(ValueError, match='programming error'):
         main(root, store)
     assert store.read_bytes() == before
+
+
+# F-4.6: an accepted risk lasts at most 365 days, and can be revoked with a recorded reason.
+
+ACCEPTED_AT = datetime(2026, 12, 2, tzinfo=timezone.utc)
+LIMIT = '2027-12-02'                                   # 365 days after ACCEPTED_AT, at 00:00 UTC
+
+
+@pytest.mark.parametrize('now, recorded', [
+    (ACCEPTED_AT + timedelta(seconds=1), True),          # just under 365 days
+    (ACCEPTED_AT, True),                                 # exactly 365 days
+    (ACCEPTED_AT - timedelta(seconds=1), False),         # just over 365 days
+], ids=['just-under', 'at', 'just-over'])
+def test_an_expiry_at_most_365_days_after_the_accept_time_is_recorded_and_a_later_one_refused(
+        tmp_path, clock, capsys, now, recorded):
+    root = work_tree(tmp_path / 'repo', {'app.py': 'eval(data)'})
+    store = tmp_path / 'findings.db'
+    assert MAX_ACCEPT_DAYS == 365
+    clock.now = ACCEPTED_AT - timedelta(days=1)
+    assert main(root, store) == 1
+    capsys.readouterr()
+    before = store.read_bytes()
+    clock.now = now
+    status = main(root, store, *accepting(until=LIMIT)[4:])
+    captured = capsys.readouterr()
+    if recorded:
+        assert status == 0 and captured.err == ''
+        assert rows(str(store), 'SELECT accepted_at, expires_at FROM accepted_risks') == [
+            (stamp(now), '2027-12-02T00:00:00Z')]
+    else:
+        assert status == 2 and captured.out == '' and len(captured.err.splitlines()) == 1
+        assert captured.err == (f'error: the store {store} is unchanged: the expiry 2027-12-02T00:00:00Z is more than '
+                                '365 days after now (2026-12-01T23:59:59Z)\n')
+        assert store.read_bytes() == before
+    # The library refuses the same, whatever calls it.
+    with pytest.raises(StoreError, match='more than 365 days after now'):
+        accept_risk(str(store), 'acme/web', 1, 'alice', 'r', now + timedelta(days=365, seconds=1), now=now)
+
+
+def test_revoking_ends_every_active_record_and_keeps_each_for_audit_with_who_when_and_why(tmp_path):
+    store = str(tmp_path / 'findings.db')
+    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('b.py')], now=DAY[0])
+    accept_risk(store, 'acme/web', 1, 'alice', 'expired', DAY[1], now=DAY[0])                 # record 1: expired
+    accept_risk(store, 'acme/web', 1, 'alice', 'first', DAY[8], now=DAY[0])                   # record 2
+    record_run(store, 'acme/web', 'scan, rules other', True, [finding(), finding('b.py')], now=DAY[0])
+    accept_risk(store, 'acme/web', 1, 'bob', 'other scope', DAY[7], now=DAY[0])                # record 3
+    accept_risk(store, 'acme/web', 2, 'erin', 'another finding', DAY[8], now=DAY[0])          # record 4
+    before = rows(store, 'SELECT * FROM accepted_risks ORDER BY id')
+    assert revoke_risk(store, 'acme/web', 1, 'dave', 'The endpoint is public now', now=DAY[2]) == {
+        'finding': 1, 'records': [2, 3], 'actor': 'dave', 'reason': 'The endpoint is public now',
+        'revoked_at': '2026-12-03T00:00:00Z'}
+    after = rows(store, 'SELECT * FROM accepted_risks ORDER BY id')
+    assert [row[:7] for row in after] == [row[:7] for row in before]              # nothing else in a record changes
+    assert [row[7:] for row in after] == [
+        (None, None, None),
+        ('2026-12-03T00:00:00Z', 'dave', 'The endpoint is public now'),
+        ('2026-12-03T00:00:00Z', 'dave', 'The endpoint is public now'),
+        (None, None, None)]
+    for scope in (SCOPE, 'scan, rules other'):
+        assert [d for _, d in decisions(store, 'acme/web', scope, True, [finding()], now=DAY[3])[1]] == []
+    assert decisions(store, 'acme/web', 'scan, rules other', True, [finding('b.py')], now=DAY[3])[1][0][1][
+        'accepted_risk']['actor'] == 'erin'
+    # A new record after the revocation is active again; revoking it adds only its own revocation.
+    accept_risk(store, 'acme/web', 1, 'alice', 'again', DAY[8], now=DAY[3])
+    assert decisions(store, 'acme/web', 'scan, rules other', True, [finding()], now=DAY[3])[1][0][1][
+        'accepted_risk']['reason'] == 'again'
+    assert revoke_risk(store, 'acme/web', 1, 'dave', 'no', now=DAY[4])['records'] == [5]
+
+
+def store_after(tmp_path, root, name, capsys, *actions):
+    """A store with a full scan, the store actions, then the last full scan's stdout, exit status and files."""
+    store = tmp_path / name
+    assert main(root, store) == 1
+    for action in actions:
+        assert main(root, store, *action) == 0
+    capsys.readouterr()
+    results = []
+    for n, arguments in enumerate(([], ['--json'], ['--github-annotations'], ['--list-findings'],
+                                   ['--list-findings', '--json'])):
+        outputs = [] if arguments[:1] == ['--list-findings'] else [
+            '--markdown', str(tmp_path / f'{name}{n}.md'), '--sarif', str(tmp_path / f'{name}{n}.sarif')]
+        status = main(root, store, *arguments, *outputs)
+        results.append((status, capsys.readouterr().out, *(Path(o).read_text() for o in outputs[1::2])))
+    return store, results
+
+
+def test_after_a_revocation_the_next_run_is_as_if_the_finding_never_had_an_accepted_risk(tmp_path, clock, capsys):
+    root = work_tree(tmp_path / 'repo', {'app.py': 'eval(data)', 'lib.js': 'eval(req.body.code);'})
+    accepted = tmp_path / 'accepted.db'
+    assert main(root, accepted) == 1
+    assert main(root, accepted, *accepting()[4:]) == 0 and main(root, accepted, *accepting(finding='2')[4:]) == 0
+    assert main(root, accepted) == 0                                     # both P1 findings suppressed
+    capsys.readouterr()
+    assert main(root, accepted, *revoking()[4:]) == 0 and main(root, accepted, *revoking(finding='2')[4:]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == '' and captured.out.splitlines() == [
+        'store: record 1 revoked: the risk of finding 1 is no longer accepted.',
+        'store: record 2 revoked: the risk of finding 2 is no longer accepted.']
+    _, revoked = store_after(tmp_path, root, 'revoked.db', capsys, accepting()[4:], revoking()[4:],
+                             accepting(finding='2')[4:], revoking(finding='2')[4:])
+    _, never = store_after(tmp_path, root, 'never.db', capsys)
+    # Same report, JSON, annotations, Markdown and SARIF files, listing and exit status as a store with no record.
+    assert revoked == never
+    assert [status for status, *_ in revoked] == [1, 1, 1, 0, 0]
+    report = json.loads(revoked[1][1])
+    assert report['conclusion'] == 'failure' and all(f['new'] and 'accepted_risk' not in f for f in report['findings'])
+    assert all(f['accepted_risk_until'] is None for f in json.loads(revoked[4][1])['findings'])
+    assert 'accepted risk' not in revoked[3][1] and 'accepted risk' not in revoked[0][1]
+
+
+def test_a_revoked_finding_the_adopted_baseline_saw_stays_pre_existing(tmp_path, clock, capsys):
+    root = work_tree(tmp_path / 'repo', {'app.py': 'eval(data)'})
+    store = tmp_path / 'findings.db'
+    assert main(root, store) == 1
+    for action in (['--adopt-baseline', '1', '--actor', 'bob'], accepting()[4:], revoking()[4:]):
+        assert main(root, store, *action) == 0
+    capsys.readouterr()
+    status, report = scan_json(root, store, capsys)
+    assert status == 0 and report['conclusion'] == 'success'
+    assert [(f['priority'], f['new'], f.get('baseline_run'), 'accepted_risk' in f) for f in report['findings']] == [
+        ('P1', False, 1, False)]
+
+
+@pytest.mark.parametrize('state, moment, reason', [
+    ('expired', DAY[4], 'finding 1 has no active accepted risk'),                     # at the expiry
+    ('expired', DAY[8], 'finding 1 has no active accepted risk'),                     # after it
+    ('revoked', DAY[2], 'finding 1 has no active accepted risk'),
+    ('active', DAY[2], None),
+])
+def test_revoking_an_expired_or_revoked_risk_exits_2_with_the_store_unchanged(tmp_path, clock, capsys, state,
+                                                                               moment, reason):
+    root = work_tree(tmp_path / 'repo', {'app.py': 'x = 1'})
+    store = tmp_path / 'findings.db'
+    record_run(str(store), 'acme/web', SCOPE, True, [finding()], now=DAY[0])
+    accept_risk(str(store), 'acme/web', 1, 'alice', 'reason', DAY[4], now=DAY[1])
+    if state == 'revoked':
+        revoke_risk(str(store), 'acme/web', 1, 'dave', 'ended', now=DAY[1])
+    before = store.read_bytes()
+    clock.now = moment
+    status = main(root, store, *revoking()[4:])
+    captured = capsys.readouterr()
+    if reason is None:
+        assert status == 0 and rows(str(store), 'SELECT revoked_at FROM accepted_risks') == [(stamp(moment),)]
+    else:
+        assert status == 2 and captured.out == '' and 'Traceback' not in captured.err
+        assert captured.err == f'error: the store {store} is unchanged: {reason}\n' and store.read_bytes() == before
+
+
+def test_a_store_written_by_schema_version_3_code_migrates_forward_and_its_records_still_decide(tmp_path, clock):
+    """tests/fixtures/store-v3.db was written by finding_store.py at 883d4a8 (schema version 3): run 1 saw app.py (P1)
+    and lib.py (P2) on 2026-12-01; on 2026-12-02 alice accepted app.py's risk until 2099-01-01 (before the limit),
+    bob accepted lib.py's until 2026-12-20, and carol adopted run 1 as the baseline."""
+    store = tmp_path / 'findings.db'
+    shutil.copyfile(Path(__file__).parent / 'fixtures' / 'store-v3.db', store)
+    tables = ('runs', 'findings', 'finding_events', 'run_findings', 'accepted_risks', 'baselines')
+    history = {table: rows(str(store), f'SELECT * FROM {table}') for table in tables}
+    assert rows(str(store), 'PRAGMA user_version') == [(3,)] and len(history['accepted_risks']) == 2
+    # A refusal on it writes nothing, not even the migration.
+    before = store.read_bytes()
+    for refused in (lambda: revoke_risk(str(store), 'acme/web', 9, 'dave', 'r', now=DAY[2]),
+                    lambda: accept_risk(str(store), 'acme/web', 1, 'alice', 'r', DAY[2] + timedelta(days=366),
+                                        now=DAY[2])):
+        with pytest.raises(StoreError):
+            refused()
+        assert store.read_bytes() == before
+    app, lib = finding(), finding('lib.py', 'py-dangerous-eval', priority='P2')
+    baseline, decided = decisions(str(store), 'acme/web', SCOPE, True, [app, lib], now=DAY[2])
+    assert rows(str(store), 'PRAGMA user_version') == [(4,)]
+    assert rows(str(store), 'SELECT version, applied_at FROM schema_migrations') == [
+        (1, '2026-12-01T00:00:00Z'), (2, '2026-12-01T00:00:00Z'), (3, '2026-12-01T00:00:00Z'),
+        (4, '2026-12-03T00:00:00Z')]
+    assert {table: [row[:len(history[table][0])] for row in rows(str(store), f'SELECT * FROM {table}')]
+            for table in tables} == history
+    assert rows(str(store), 'SELECT revoked_at, revoked_by, revoked_reason FROM accepted_risks') == [(None,) * 3] * 2
+    # A record written before the limit keeps its expiry and still decides, until it is revoked.
+    assert baseline == 1 and [(d['accepted_risk']['expires_at'], d['baseline_run']) for _, d in decided] == [
+        ('2099-01-01T00:00:00Z', 1), ('2026-12-20T00:00:00Z', 1)]
+    assert revoke_risk(str(store), 'acme/web', 1, 'dave', 'No unlimited acceptance', now=DAY[2])['records'] == [1]
+    assert [d for _, d in decisions(str(store), 'acme/web', SCOPE, True, [app], now=DAY[2])[1]] == [{'baseline_run': 1}]
+    assert [(f['path'], f['accepted_risk_until']) for f in open_findings(str(store), 'acme/web', now=DAY[2])] == [
+        ('app.py', None), ('lib.py', '2026-12-20T00:00:00Z')]
+
+
+def test_the_365_day_limit_and_the_revoke_action_in_docs_are_the_ones_the_code_uses():
+    docs = Path(__file__).parent.parent / 'docs'
+    store, command_line = (docs / 'store.md').read_text(), (docs / 'command-line.md').read_text()
+    assert MAX_ACCEPT_DAYS == 365
+    assert 'at most 365 days after now' in store and 'at most 365 days after now' in command_line
+    assert '--revoke-risk FINDING --reason TEXT --actor NAME' in store
+    assert '--revoke-risk FINDING --reason TEXT --actor NAME' in command_line

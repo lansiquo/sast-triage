@@ -159,7 +159,7 @@ Done when: a finding's lifecycle (first-seen, fixed, reintroduced) persists acro
 
 ### F-4.6 Limit and revoke accepted-risk decisions
 
-- Status: planned
+- Status: done
 - Owner: Needs owner (decided)
 - Why: `accept_risk` in `analyzers/finding_store.py` (line 393) refuses only an expiry that is not after now, so `--until` has no upper limit, and the store actions in `scan_repo.py` (`store_action_options`, line 720) have no way to end an accepted risk before its expiry.
 - Acceptance:
