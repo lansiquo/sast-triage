@@ -95,6 +95,7 @@ An imported finding has the same five fields, so it maps onto the same identity:
 Each of these needs a separate owner decision or approval. This record gives none of them.
 
 - **Building Step 4 or F-7.1:** each keeps its "Needs owner" mark in ROADMAP.md.
+Building Step 4 F-4.1 to F-4.5 was approved on 2026-12-02 (owner decision recorded privately).
 - **A schema:** tables, columns, migrations and retention.
 - **A Postgres dependency or server**, and when to move.
 - **Findings without a fingerprint, renamed files, and the same flaw from two tools:** how the store treats them.
