@@ -151,9 +151,9 @@ Done when: a finding's lifecycle (first-seen, fixed, reintroduced) persists acro
 |---|---|---|---|---|---|
 | F-4.1 | Persist completed runs and stable finding records | M | done | Needs owner (decided) | Replaying a completed run duplicates no finding and keeps first-seen. |
 | F-4.2 | Track fixed and reintroduced findings | M | done | Needs owner (decided) | Only a complete same-scope run can mark an absent finding fixed. |
-| F-4.3 | Record expiring accepted-risk decisions | M | planned | Needs owner | A fake clock shows expiry restores unsuppressed behavior; `nosemgrep` creates no record. |
-| F-4.4 | Adopt an explicit branch baseline | M | planned | Needs owner | After adopting a complete run, only an additional finding is new. |
-| F-4.5 | Compute finding age and overdue status | S | planned | Needs owner | Fake-clock tests cover just before, at and after each deadline. |
+| F-4.3 | Record expiring accepted-risk decisions | M | done | Needs owner (decided) | A fake clock shows expiry restores unsuppressed behavior; `nosemgrep` creates no record. |
+| F-4.4 | Adopt an explicit branch baseline | M | done | Needs owner (decided) | After adopting a complete run, only an additional finding is new. |
+| F-4.5 | Compute finding age and overdue status | S | done | Needs owner (decided) | Fake-clock tests cover just before, at and after each deadline. |
 
 ## Step 5: Multi-tenancy, policy-as-code and access control
 

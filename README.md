@@ -95,7 +95,7 @@ A whole-project scan skips virtual environments (folders with a `pyvenv.cfg`) an
 It lists what it skipped ([skipped files](docs/command-line.md#skipped-files)).
 `--import-sarif` triages a Semgrep or CodeQL SARIF report instead of scanning
 ([imported reports](docs/command-line.md#imported-reports)).
-`--store FILE --repository NAME` records each finding's first-seen, fixed and reintroduced runs in a SQLite file ([finding store](docs/store.md)).
+`--store FILE --repository NAME` records each finding's first-seen, fixed and reintroduced runs in a SQLite file, with expiring accepted risks, an adopted baseline and each finding's age and due time ([finding store](docs/store.md)).
 [docs/command-line.md](docs/command-line.md) explains every option.
 
 ## Install as a package (local build)

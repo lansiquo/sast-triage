@@ -21,14 +21,17 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
-from analyzers.finding_store import StoreError, record_run
+from analyzers.finding_store import StoreError, accept_risk, adopt_baseline, open_findings, record_run
 from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, _severity_floor,
                                       add_fingerprints, ascii_name, is_utf8_name, run_semgrep, summarize_findings,
                                       to_github_annotations)
 from analyzers.sarif_import import MAX_BYTES as SARIF_MAX_BYTES, SarifImportError, load_report
-from analyzers.triage import NOT_IN_BASE, ChangedLines, added_lines, gate, is_source_path, is_test_path, label
+from analyzers.triage import (NOT_IN_BASE, PRIORITY_ORDER, ChangedLines, added_lines, gate, is_source_path,
+                              is_test_path, label)
 from trusted_rules import OFFLINE_RULESET
 
 # Dependencies, build output and VCS metadata. The runner never scans the
@@ -498,20 +501,32 @@ def log_safe(text, lines=False, json_text=False):
     return LINE_BREAKING.sub('?', text).replace('##[', '#?[')
 
 
-def print_summary(title, findings, conclusion, base=None):
+def print_summary(title, findings, conclusion, base=None, baseline=None):
     """One line per triaged finding, then the Check Run's Markdown summary with the gate result."""
     print(f'\n{title}: {conclusion.upper()}')
     for f in findings:
         label = 'new' if f['new'] else 'pre-existing'
         note = '  (line unchanged; not in the base version)' if f.get('new_because') == NOT_IN_BASE else ''
+        if f.get('accepted_risk'):
+            note += f"  (accepted risk until {f['accepted_risk']['expires_at']})"
+        if f.get('baseline_run'):
+            note += f"  (in the baseline, run {f['baseline_run']})"
         print(log_safe(f"  [{f['priority']}, {label}] {f['path']}:{f['start_line']}  {f['rule_id']}{note}"))
-    print(markdown([{**f, 'path': log_safe(f['path'])} for f in findings], base))
+    print(markdown([{**f, 'path': log_safe(f['path'])} for f in findings], base, baseline))
 
 
-def markdown(findings, base=None):
-    """The Check Run's Markdown summary, with the "new" legend worded for this kind of scan."""
+def markdown(findings, base=None, baseline=None):
+    """The Check Run's Markdown summary, with the "new" legend worded for this kind of scan.
+
+    With the store, a full scan against an adopted baseline words the legend for it, and findings with an
+    active accepted risk are counted in one more sentence.
+    """
     meaning = (f'New: on lines changed since {base}, or not in the file before those changes.' if base
+               else f'New: not in the baseline adopted from run {baseline}.' if baseline
                else 'New: every finding in a full scan.')
+    accepted = sum(1 for f in findings if f.get('accepted_risk'))
+    if accepted:
+        meaning += f' Accepted risk: {accepted} pre-existing until the accepted risk expires.'
     return summarize_findings(findings)[1].replace(NEW_LEGEND, meaning)
 
 
@@ -620,8 +635,36 @@ def skipped_note(skipped):
     return f'\n\nSkipped changed files (dependency or tool folders, or minified): {shown}{more}.'
 
 
+MAX_ACTOR, MAX_REASON = 100, 500   # characters in --actor and --reason
+# The options that scan, which a store action (--accept-risk, --adopt-baseline, --list-findings) does not.
+SCAN_OPTIONS = ('base', 'markdown', 'sarif', 'github_annotations', 'import_sarif', 'base_sarif')
+
+
+def record_id(text):
+    """A finding or run number of the store: digits only, at most 18 of them, so SQLite can hold it."""
+    if not re.fullmatch(r'[1-9][0-9]{0,17}', text):
+        raise argparse.ArgumentTypeError(f'not a finding or run number: {log_safe(text)[:40]}')
+    return int(text)
+
+
+def expiry(text):
+    """--until DATE: an ISO date, YYYY-MM-DD. The record expires at the start of that day, 00:00 UTC."""
+    try:
+        if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', text):
+            return datetime.strptime(text, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f'not a date as YYYY-MM-DD: {log_safe(text)[:40]}')
+
+
+def plain_text(text, limit):
+    """True for non-blank text of at most `limit` characters with no control, format or line-ending character."""
+    return (bool(text.strip()) and len(text) <= limit
+            and not any(unicodedata.category(c)[0] == 'C' or unicodedata.category(c) in ('Zl', 'Zp') for c in text))
+
+
 def arguments(argv):
-    """The parsed command line, with `root` (the resolved project folder) added. Usage errors exit 2."""
+    """The parsed command line, with `root` (the resolved project folder) and `action` added. Usage errors exit 2."""
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('directory', type=Path, help='project to scan')
     parser.add_argument('--json', action='store_true', help='print the triaged findings as JSON instead of the report')
@@ -645,7 +688,9 @@ def arguments(argv):
                         help='also record the run and each finding\'s lifecycle in this SQLite file; needs '
                              '--repository and DIRECTORY at the top of a git work tree')
     parser.add_argument('--repository', metavar='NAME', help='with --store: the name the findings are stored under')
+    store_action_options(parser)
     args = parser.parse_args(argv)
+    store_action_usage(parser, args)
     if args.github_annotations and args.json:
         parser.error('--github-annotations cannot be used with --json: the commands would not be JSON')
     if (args.store is None) != (args.repository is None):
@@ -670,6 +715,49 @@ def arguments(argv):
     if args.import_sarif and args.base and not args.base_sarif:
         parser.error('--import-sarif with --base needs --base-sarif, the report of the base version')
     return args
+
+
+def store_action_options(parser):
+    """The store actions (F-4.3 to F-4.5): one decision recorded, or the findings listed, without a scan."""
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--accept-risk', type=record_id, metavar='FINDING',
+                         help='with --store, --until, --reason and --actor: accept the risk of this stored finding '
+                              'until the date, instead of scanning')
+    actions.add_argument('--adopt-baseline', type=record_id, metavar='RUN',
+                         help='with --store and --actor: adopt this complete run as the baseline of full scans, '
+                              'instead of scanning')
+    actions.add_argument('--list-findings', action='store_true',
+                         help="with --store: list the open findings with their age and due time, instead of scanning")
+    parser.add_argument('--until', type=expiry, metavar='DATE',
+                        help='with --accept-risk: the record expires at the start of this day (YYYY-MM-DD, UTC)')
+    parser.add_argument('--reason', metavar='TEXT', help=f'with --accept-risk: why (at most {MAX_REASON} characters)')
+    parser.add_argument('--actor', metavar='NAME',
+                        help=f'with --accept-risk or --adopt-baseline: who decides (at most {MAX_ACTOR} characters)')
+
+
+def store_action_usage(parser, args):
+    """Usage errors of the store actions (F-4.3 to F-4.5), which record a decision or list findings without a scan."""
+    def flag(name):
+        return '--' + name.replace('_', '-')
+
+    args.action = next((name for name in ('accept_risk', 'adopt_baseline', 'list_findings') if getattr(args, name)),
+                       None)
+    needs = {'until': ('accept_risk',), 'reason': ('accept_risk',), 'actor': ('accept_risk', 'adopt_baseline')}
+    for option, actions in needs.items():
+        if args.action in actions and getattr(args, option) is None:
+            parser.error(f'{flag(args.action)} needs {flag(option)}')
+        if args.action not in actions and getattr(args, option) is not None:
+            parser.error(f'{flag(option)} is used only with {" or ".join(map(flag, actions))}')
+    if args.action is None:
+        return
+    if args.store is None:
+        parser.error(f'{flag(args.action)} needs --store and --repository')
+    if any(getattr(args, option) for option in SCAN_OPTIONS) or (args.json and args.action != 'list_findings'):
+        parser.error(f'{flag(args.action)} does not scan: leave out the scan options')
+    if args.actor is not None and not plain_text(args.actor, MAX_ACTOR):
+        parser.error(f'--actor needs a name of at most {MAX_ACTOR} characters, without control characters')
+    if args.reason is not None and not plain_text(args.reason, MAX_REASON):
+        parser.error(f'--reason needs a text of at most {MAX_REASON} characters, without control characters')
 
 
 def unusable_files(root: Path, files, changed=True, reported=False):
@@ -851,20 +939,25 @@ def imported(args):
 SCAN_SCOPE = 'scan, rules ' + hashlib.sha256(OFFLINE_RULESET.encode()).hexdigest()[:16]
 
 
+def store_scope(args):
+    """The scope of this run in the store: imported reports, or the scan's rules and severity floor."""
+    if args.import_sarif:
+        return 'imported reports'
+    floor = _severity_floor(os.getenv('PRSEC_SEMGREP_MIN_SEVERITY'))
+    return f'{SCAN_SCOPE}, severity floor {floor or "none"}'
+
+
 def stored(args, result):
     """Record the run in the --store before any output file is written. Returns ERROR when it can't be recorded.
 
     Only a full scan is a complete run, which can mark a finding it no longer sees fixed: a --base scan reads only the
     changed files, and sast-triage can't tell whether an imported report covered the whole repository.
+    In the same transaction, the store's decisions are read; decided() relabels the findings with them.
     """
-    if args.import_sarif:
-        scope = 'imported reports'
-    else:
-        floor = _severity_floor(os.getenv('PRSEC_SEMGREP_MIN_SEVERITY'))
-        scope = f'{SCAN_SCOPE}, severity floor {floor or "none"}'
+    scope, complete = store_scope(args), not (args.base or args.import_sarif)
     try:
-        summary = record_run(args.store, args.repository, scope, not (args.base or args.import_sarif),
-                             result['findings'], [path for path, _ in result['left_out']])
+        summary = record_run(args.store, args.repository, scope, complete, result['findings'],
+                             [path for path, _ in result['left_out']], decide=True)
     except StoreError as error:
         print(f'error: cannot record the run in the store {log_safe(args.store)}, no result issued. '
               f'{log_safe(str(error))}', file=sys.stderr)
@@ -876,7 +969,63 @@ def stored(args, result):
               f"{summary['reintroduced']} reintroduced, {summary['fixed']} fixed"
               + (f", {summary['unidentified']} without a fingerprint not stored" if summary['unidentified'] else '')
               + '.', file=sys.stderr)
+    decided(result, *summary['decisions'])
     return None
+
+
+def decided(result, baseline, decided_findings):
+    """Relabel as pre-existing each finding with an active accepted risk or in the adopted baseline, and re-gate.
+
+    Each such finding keeps its priority and every output still lists it, with `accepted_risk` or `baseline_run`
+    saying why. With no decision and no baseline, the result is unchanged.
+    """
+    if baseline is None and not decided_findings:
+        return
+    for f, decision in decided_findings:
+        f.update(decision, new=False, new_because=None)
+    findings = result['findings']
+    # As analyzers.triage ranks them: P1 first, new before pre-existing, then by file and line.
+    findings.sort(key=lambda f: (PRIORITY_ORDER[f['priority']], not f['new'], f['path'], f['start_line']))
+    if result['conclusion'] != 'neutral':
+        result['conclusion'] = gate(findings)
+    result['baseline'] = baseline
+    accepted = sum(1 for _, decision in decided_findings if 'accepted_risk' in decision)
+    in_baseline = sum(1 for _, decision in decided_findings if 'baseline_run' in decision)
+    print(f'store: counted as pre-existing: {accepted} with an active accepted risk'
+          + (f', {in_baseline} in the baseline adopted from run {baseline}' if baseline else '') + '.', file=sys.stderr)
+
+
+def store_action(args):
+    """--accept-risk, --adopt-baseline or --list-findings: one change to the store, or a listing, without a scan."""
+    try:
+        if args.action == 'accept_risk':
+            record = accept_risk(args.store, args.repository, args.accept_risk, args.actor, args.reason, args.until)
+            print(f"store: record {record['record']}: the risk of finding {record['finding']} is accepted until "
+                  f"{record['expires_at']}, in runs of its scope.")
+        elif args.action == 'adopt_baseline':
+            adopted = adopt_baseline(args.store, args.repository, args.adopt_baseline, store_scope(args), args.actor)
+            print(f"store: run {adopted['run']} ({adopted['findings']} findings) is the baseline of full scans "
+                  'of this scope; only a finding it does not have is new.')
+        else:
+            print_findings(args, open_findings(args.store, args.repository))
+    except StoreError as error:
+        print(f'error: the store {log_safe(args.store)} is unchanged: {log_safe(str(error))}', file=sys.stderr)
+        return ERROR
+    return PASS
+
+
+def print_findings(args, listed):
+    """--list-findings: each open finding with its age, due time and overdue status, or the same as JSON."""
+    if args.json:
+        print(log_safe(json.dumps({'repository': args.repository, 'findings': listed}, indent=2), json_text=True))
+        return
+    print(log_safe(f'store: {len(listed)} open findings of {args.repository}.'))
+    for f in listed:
+        status = ', OVERDUE' if f['overdue'] else ''
+        if f['accepted_risk_until']:
+            status += f", accepted risk until {f['accepted_risk_until']}"
+        print(log_safe(f"  #{f['id']} [{f['priority']}] {f['path']}:{f['start_line']}  {f['rule_id']}  "
+                       f"age {f['age_days']} days, due {f['due_at']}{status}"))
 
 
 def write_outputs(args, result):
@@ -905,7 +1054,8 @@ def write_outputs(args, result):
                     pass   # it can't be put back if the rename fails, and the error then says so
             try:
                 note = f'\n\nSkipped: {skipped_paths(left_out, code=True)}.' if left_out else ''
-                args.markdown.write_text(markdown(findings, args.base) + skipped_note(skipped) + note + '\n')
+                args.markdown.write_text(markdown(findings, args.base, result.get('baseline')) + skipped_note(skipped)
+                                         + note + '\n')
             except OSError as error:
                 print(f'error: could not write the Markdown file {args.markdown}, no result issued.\n{error}',
                       file=sys.stderr)
@@ -942,6 +1092,8 @@ def print_report(args, result):
     if args.import_sarif:
         scan = f'imported reports, changes since {args.base}' if args.base else \
             'imported reports, full: every finding counts as new'
+    elif result.get('baseline'):
+        scan = f"full: a finding is new unless the baseline adopted from run {result['baseline']} has it"
     else:
         scan = f'changes since {args.base}' if args.base else 'full: every finding counts as new'
     if args.json:
@@ -973,7 +1125,8 @@ def print_report(args, result):
         title = f'Changes since {args.base} ({len(files)} files)'
     else:
         print(f'sast-triage full scan of {args.directory}')
-        print('Full scan: every finding counts as new (there is no diff).')
+        print(f"Full scan: a finding is new unless the baseline adopted from run {result['baseline']} has it."
+              if result.get('baseline') else 'Full scan: every finding counts as new (there is no diff).')
         print(f'{len(files)} Python, JavaScript and TypeScript files, {RULE_COUNT} service-owned rules.')
         title = f'Full scan ({len(files)} files)'
     if not args.import_sarif:
@@ -984,7 +1137,7 @@ def print_report(args, result):
     if left_out:
         print(log_safe(f'Skipped: {skipped_paths(left_out)}.'))
     if files or args.import_sarif:
-        print_summary(title, findings, result['conclusion'], args.base)
+        print_summary(title, findings, result['conclusion'], args.base, result.get('baseline'))
     else:
         print('\nNo supported Python, JavaScript or TypeScript files to scan.')
     if args.github_annotations:
@@ -994,6 +1147,8 @@ def print_report(args, result):
 
 def main(argv=None):
     args = arguments(argv)
+    if args.action:
+        return store_action(args)
     result = imported(args) if args.import_sarif else scanned(args)
     if (result == ERROR or (args.store is not None and stored(args, result) == ERROR)
             or write_outputs(args, result) == ERROR):

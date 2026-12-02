@@ -2,7 +2,9 @@
 
 `--store FILE --repository NAME` records each command-line run, and the lifecycle of each finding it
 reports, in the SQLite file `FILE`. A finding is first seen, then fixed when a complete run no longer
-sees it, then reintroduced if a later run sees it again. The store follows
+sees it, then reintroduced if a later run sees it again. A team can also
+[accept a finding's risk until a date](#accepted-risk), [adopt a run as the baseline](#baseline) of full
+scans, and [list each open finding's age and due time](#age-and-due-time). The store follows
 [decision 0004](decisions/0004-finding-datastore.md): SQLite on the one host, with its stable finding
 identity. It uses Python's built-in `sqlite3` module and adds no dependency.
 
@@ -25,8 +27,9 @@ scan_repo.py . --store findings.db --repository acme/web
 - A new store file is created with mode 600 only when `FILE` does not exist. An existing file must
   already be a sast-triage store; even a zero-length or one-byte file is refused unchanged.
 - One line on standard error says what the run changed, for example
-  `store: run 3 recorded, 1 findings: 0 first seen, 0 reintroduced, 1 fixed.` The report on standard
-  output and the `--json` document are the same as without `--store`.
+  `store: run 3 recorded, 1 findings: 0 first seen, 0 reintroduced, 1 fixed.` With no accepted risk and
+  no baseline, the report on standard output, the `--json` document, the `--markdown` and `--sarif`
+  files and the exit status are the same as without `--store`.
 
 ## What makes a finding
 
@@ -73,20 +76,128 @@ records nothing.
 The `finding_events` table keeps each finding's history: one `first_seen`, `fixed` or `reintroduced`
 row per run that changed it.
 
+## Decisions without a scan
+
+`--accept-risk`, `--adopt-baseline` and `--list-findings` each need `--store` and `--repository`, and
+`DIRECTORY` at the top of the git work tree, which they do not scan. They take no scan option (`--base`,
+`--markdown`, `--sarif`, `--github-annotations`, `--import-sarif`, `--base-sarif`; `--json` only with
+`--list-findings`), use an existing store only, and exit 0 when done or 2 with nothing written. Every
+time the store writes or compares is UTC, from one clock (`utc_now()` in `analyzers/finding_store.py`).
+
+### Accepted risk
+
+```bash
+scan_repo.py . --store findings.db --repository acme/web \
+  --accept-risk 12 --until 2027-03-01 --reason "Admin-only endpoint; fix planned in Q1" --actor alice
+```
+
+- `--accept-risk FINDING` names a stored open finding of the repository by its number (`#12` in
+  `--list-findings`). `--until`, `--reason` and `--actor` are required: there is no record without an
+  expiry.
+- The record keeps who accepted it (`--actor`, at most 100 characters), why (`--reason`, at most 500
+  characters), when, and its expiry: the start of the `--until` day, 00:00 UTC. The date is written as
+  `YYYY-MM-DD` and must be after now.
+- While the record is active, a run of the same scope reports the finding as pre-existing, with
+  `accepted_risk` (`actor`, `reason`, `accepted_at`, `expires_at`) in `--json` and
+  `(accepted risk until ...)` on its report line, so it no longer fails the gate. It is still listed
+  in every output, keeps its priority, and its annotation is a notice. A line on standard error says
+  how many findings were counted as pre-existing.
+- At its expiry and after, the record suppresses nothing: the run's output and exit status are what
+  they are without it. The record is kept for audit.
+- A record applies only to the stored finding it names, in the scope of the run that saw it last: it
+  never applies to another repository, another tool's finding of the same rule and lines, or a run
+  under other rules or another severity floor. A `--base` scan has the same scope as a full scan, so a
+  record applies to both.
+- A record decides nothing while the run has another finding in the same file with the same tool, rule
+  and covered text (a copy of the accepted lines) and no active record of its own: an added copy is
+  never suppressed by the record of the original.
+- A `nosemgrep` comment in the scanned code creates no record: the scan ignores such comments, so the
+  finding is reported and gates as before.
+- A finding with more than one active record uses the one that expires last. A record can't be
+  changed or removed; a new record can extend it.
+
+### Baseline
+
+```bash
+scan_repo.py . --store findings.db --repository acme/web --adopt-baseline 4 --actor bob
+```
+
+- `--adopt-baseline RUN` adopts recorded run `RUN` as the baseline of later full scans of the
+  repository with the same scope, recording who (`--actor`) and when. It changes no stored finding.
+- Only a complete run (a full scan) of the scope of this scan, the current rules and severity floor,
+  can be adopted. A `--base` scan, an imported report, a run under other rules or another severity
+  floor, or another repository's run is refused. So is a run recorded before schema version 2, which
+  did not keep the list of its findings, even when it had zero findings. The refusal says
+  `run RUN was recorded before the store kept each run's findings; record a new full scan and adopt it`.
+  Schema version 3 records each new run's format explicitly. An empty run in an existing version-2
+  draft store has no proof of its format and is also refused; a fresh full scan records a new run
+  instead of replaying that ambiguous empty run. No timestamp comparison guesses its format.
+- After adopting a complete run, a full scan reports a finding the baseline run saw as pre-existing,
+  with `baseline_run` in `--json` and `(in the baseline, run 4)` on its report line, so only an
+  additional finding is new. The report says
+  `Full scan: a finding is new unless the baseline adopted from run 4 has it.`, and the Markdown
+  legend says `New: not in the baseline adopted from run 4.`
+- The latest adoption is the baseline. A `--base` scan and an imported report label findings as before.
+- Keep one baseline per branch by storing each branch under its own `--repository` name or store file.
+
+### Age and due time
+
+```bash
+scan_repo.py . --store findings.db --repository acme/web --list-findings [--json]
+```
+
+lists each open finding with its number, priority, path, line and rule, its age in whole days since the
+run that first saw it, its due time and whether it is overdue. A finding is due this many days after it
+was first seen:
+
+| Priority | Days |
+|---|---|
+| P1 | 7 |
+| P2 | 30 |
+| P3 | 90 |
+
+The table is `DEADLINE_DAYS` in `analyzers/finding_store.py`, and a test checks that both agree. A
+finding with no priority gets the shortest deadline; an unknown priority string makes the store
+unusable. A finding is overdue once its due time has
+passed: at the due time exactly it is not yet overdue. A finding with an active accepted risk is not
+overdue. A reintroduced finding keeps its first-seen time, so its age counts from then. For example:
+
+```text
+store: 1 open findings of acme/web.
+  #1 [P1] app.py:1  py-dangerous-eval  age 8 days, due 2026-12-08T00:00:00Z, OVERDUE
+```
+
+With `--json`, each finding has `id`, `path`, `tool`, `rule_id`, `occurrence`, `priority`, `severity`,
+`start_line`, `first_seen_at`, `age_days`, `due_at`, `overdue` and `accepted_risk_until`.
+
 ## Failures
 
 Each of these exits with status 2 and
-`error: cannot record the run in the store FILE, no result issued.`, followed by the reason on the
+`error: cannot record the run in the store FILE, no result issued.` (for `--accept-risk`,
+`--adopt-baseline` and `--list-findings`: `error: the store FILE is unchanged:`), followed by the reason on the
 same line, with no traceback. The store's bytes are unchanged, no run is recorded, and no report,
 `--markdown` file or `--sarif` file is written:
 
 - any existing file that is not a sast-triage store, including zero-length, one-byte, two-byte and
   random-byte files, or a foreign SQLite database (even one with no tables);
 - a store that is truncated or corrupt (`PRAGMA quick_check`);
-- a store from a newer schema version than this sast-triage supports;
+- a store with an unknown schema version, including a negative version or a newer version than this
+  sast-triage supports;
+- unreadable stored data: missing columns or referenced rows, missing required values, wrong types,
+  noncanonical or impossible UTC timestamps, dates whose due time would overflow, unknown status,
+  priority or severity strings, invalid numeric ranges, reversed line ranges or invalid expiry order.
+  All commands validate stored data before any migration or write and use the same
+  `cannot use this store: unreadable stored data` reason. Optional NULL metadata remains supported;
 - a store another process is writing for more than 5 seconds (locked);
 - a store that can't be created or opened, such as one in a missing folder or a folder's name. No new
-  file is left behind.
+  file is left behind. `--accept-risk`, `--adopt-baseline` and `--list-findings` never create a store.
+
+`--accept-risk` and `--adopt-baseline` also exit with status 2 and write nothing when the finding is
+not an open finding of the repository, the expiry is not after now, or the run can't be a baseline.
+A date that is not a real `YYYY-MM-DD` date, a finding or run number that is not a plain number, and
+an `--actor` or `--reason` that is blank, too long, or has a control, format or line-ending character
+(such as a terminal escape) are usage errors, with exit status 2. Printed paths and names replace
+control characters with `?`.
 
 Every change a run makes is one transaction. The run is recorded before the output files are written:
 if an output file then can't be written, the command exits with status 2 and the run stays recorded,
@@ -96,13 +207,20 @@ Paths and rule IDs are stored in full, however long.
 
 ## Schema
 
-The schema version is SQLite's `PRAGMA user_version`, now 1. Each forward migration runs in order from
-the store's version, in the same transaction as the run, and is recorded in `schema_migrations` with
-the time it was applied.
+The schema version is SQLite's `PRAGMA user_version`, now 3. Each forward migration runs in order from
+the store's version, in the same transaction as the run or decision, and is recorded in
+`schema_migrations` with the time it was applied. Stores of versions 1 and 2 migrate forward on first
+use, preserving their history. Version 3 adds `runs.recorded_schema`: old runs default to 1, and
+existing version-2 runs with stored finding membership are marked 2. New runs record their schema
+version directly. Empty old runs remain unproven, including when migration and recording share a
+timestamp or the clock moves backwards.
 
 | Table | Holds |
 |---|---|
 | `schema_migrations` | `version`, `applied_at` |
-| `runs` | `id`, `repository`, `scope`, `complete`, `run_key` (a digest of what the run saw), `recorded_at`, `findings`, `unidentified` |
+| `runs` | `id`, `repository`, `scope`, `complete`, `run_key` (a digest of what the run saw), `recorded_at`, `findings`, `unidentified`, `recorded_schema` (version 3) |
 | `findings` | `id`, the identity (`repository`, `path`, `tool`, `rule_id`, `fingerprint`, `occurrence`, unique together), `status` (`open` or `fixed`), `scope` of the run that saw it last, `first_seen_run`, `last_seen_run`, and the latest `severity`, `priority`, `cwe`, `start_line`, `end_line` |
 | `finding_events` | `finding_id`, `run_id`, `event` (`first_seen`, `fixed` or `reintroduced`) |
+| `run_findings` | `run_id`, `finding_id`: each finding a run saw (version 2) |
+| `accepted_risks` | `id`, `finding_id`, `scope`, `actor`, `reason`, `accepted_at`, `expires_at` (after `accepted_at`) (version 2) |
+| `baselines` | `id`, `repository`, `scope`, `run_id`, `actor`, `adopted_at` (version 2) |
