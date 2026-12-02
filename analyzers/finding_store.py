@@ -4,22 +4,29 @@ Decision 0004 (docs/decisions/0004-finding-datastore.md) sets the store and the 
 are the same finding when their repository, path, tool, rule id, fingerprint and occurrence are equal.
 A finding is first seen by one run, stays open while runs see it, is marked fixed only by a complete run
 of the same scope that does not see it, and is reintroduced when a later run sees it again.
-Only Python's built-in sqlite3 is used. Every change a run makes is one transaction: on any error
-nothing is written.
+A team can accept a finding's risk until an expiry (F-4.3), adopt a complete run as the baseline of its
+scope (F-4.4), and list each open finding's age and due time (F-4.5). Every time comes from utc_now().
+Only Python's built-in sqlite3 is used. Every change is one transaction: on any error nothing is written.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import sqlite3
 from collections import defaultdict
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LOCK_TIMEOUT = 5.0   # seconds to wait for another process that is writing the store
 NO_TOOL = ''         # sast-triage's own scan sets no tool; SQLite never matches NULL in a unique key
+STAMP = '%Y-%m-%dT%H:%M:%SZ'   # every stored time: UTC, to the second, so text order is time order
+# Days from a finding's first-seen time to its due time, by priority (F-4.5). docs/store.md shows this table.
+# A finding with any other priority gets the shortest deadline.
+DEADLINE_DAYS = {'P1': 7, 'P2': 30, 'P3': 90}
 
 # Each schema version's forward migration, applied in order from the store's PRAGMA user_version.
 MIGRATIONS = {
@@ -61,11 +68,48 @@ MIGRATIONS = {
             event TEXT NOT NULL CHECK (event IN ('first_seen', 'fixed', 'reintroduced')),
             PRIMARY KEY (finding_id, run_id))''',
     ),
+    2: (
+        # Which findings each run saw, so a run can be adopted as a baseline. Runs recorded before have none.
+        '''CREATE TABLE run_findings (
+            run_id INTEGER NOT NULL REFERENCES runs (id),
+            finding_id INTEGER NOT NULL REFERENCES findings (id),
+            PRIMARY KEY (run_id, finding_id))''',
+        '''CREATE TABLE accepted_risks (
+            id INTEGER PRIMARY KEY,
+            finding_id INTEGER NOT NULL REFERENCES findings (id),
+            scope TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            accepted_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            CHECK (expires_at > accepted_at))''',
+        'CREATE INDEX accepted_risks_by_finding ON accepted_risks (finding_id, scope, expires_at)',
+        '''CREATE TABLE baselines (
+            id INTEGER PRIMARY KEY,
+            repository TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            run_id INTEGER NOT NULL REFERENCES runs (id),
+            actor TEXT NOT NULL,
+            adopted_at TEXT NOT NULL)''',
+    ),
 }
 
 
 class StoreError(Exception):
-    """The store can't be read, migrated or written. Nothing was written."""
+    """The store can't be read, migrated or written, or refused the change. Nothing was written."""
+
+
+def utc_now() -> datetime:
+    """The one clock every stored and compared time comes from, in UTC. Tests replace it with a fake clock."""
+    return datetime.now(timezone.utc)
+
+
+def stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime(STAMP)
+
+
+def parsed(text: str) -> datetime:
+    return datetime.strptime(text, STAMP).replace(tzinfo=timezone.utc)
 
 
 def identify(findings: Iterable[Dict[str, Any]]) -> Tuple[List[Tuple[tuple, Dict[str, Any]]], List[str]]:
@@ -114,18 +158,31 @@ def record_run(store: str, repository: str, scope: str, complete: bool, findings
     run_key = hashlib.sha256(json.dumps([repository, scope, complete, seen, kept]).encode()).hexdigest()
     run = {'repository': repository, 'scope': scope, 'complete': complete, 'keyed': keyed, 'kept': kept,
            'key': run_key, 'unidentified': sum(1 for f in findings if not f.get('fingerprint')),
-           'stamp': (now or datetime.now(timezone.utc)).strftime('%Y-%m-%dT%H:%M:%SZ')}
-    created = not os.path.lexists(store)
+           'stamp': stamp(now or utc_now())}
+    with _transaction(store, run['stamp'], create=True) as db:
+        return _record(db, run)
+
+
+@contextmanager
+def _transaction(store: str, when: str, create: bool = False):
+    """The store, checked and migrated, in one write transaction that commits only when the block ends cleanly.
+
+    create=True creates a missing store. Raises StoreError, having written nothing (and left no new file),
+    when the store can't be used; a StoreError the block raises also writes nothing.
+    """
+    created = create and not os.path.lexists(store)
     db = None
     try:
         if created:
             os.close(os.open(store, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        elif not os.path.lexists(store):   # sqlite3 would create it
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
         db = sqlite3.connect(store, timeout=LOCK_TIMEOUT, isolation_level=None)
         db.execute('BEGIN IMMEDIATE')
         try:
             _check(db, created)
-            _migrate(db, run['stamp'])
-            summary = _record(db, run)
+            _migrate(db, when)
+            yield db
             db.execute('COMMIT')
         except BaseException:
             if db.in_transaction:
@@ -134,14 +191,16 @@ def record_run(store: str, repository: str, scope: str, complete: bool, findings
     except (OSError, sqlite3.Error) as error:
         if db is not None:
             db.close()
+            db = None
         if created:
             try:
                 os.unlink(store)
             except OSError:
                 pass
         raise StoreError(f'cannot use the store: {getattr(error, "strerror", None) or error}') from None
-    db.close()
-    return summary
+    finally:
+        if db is not None:
+            db.close()
 
 
 def _check(db: sqlite3.Connection, created: bool) -> None:
@@ -191,8 +250,10 @@ def _record(db: sqlite3.Connection, run: Dict[str, Any]) -> Dict[str, Any]:
                 "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (repository, *key, scope, run_id, run_id, *latest_values(f))).lastrowid
             _event(db, finding, run_id, 'first_seen')
+            _saw(db, run_id, finding)
             summary['new'] += 1
             continue
+        _saw(db, run_id, row[0])
         db.execute("UPDATE findings SET status = 'open', scope = ?, last_seen_run = ?, severity = ?, priority = ?, "
                    'cwe = ?, start_line = ?, end_line = ? WHERE id = ?', (scope, run_id, *latest_values(f), row[0]))
         if row[1] == 'fixed':
@@ -221,3 +282,114 @@ def _mark_fixed(db, repository, scope, run, kept) -> int:
 
 def _event(db, finding, run, event) -> None:
     db.execute('INSERT INTO finding_events (finding_id, run_id, event) VALUES (?, ?, ?)', (finding, run, event))
+
+
+def _saw(db, run, finding) -> None:
+    db.execute('INSERT INTO run_findings (run_id, finding_id) VALUES (?, ?)', (run, finding))
+
+
+def accept_risk(store: str, repository: str, finding: int, actor: str, reason: str, expires: datetime,
+                now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Record that `actor` accepts the risk of open finding `finding` of `repository`, for `reason`, until `expires`.
+
+    The record is kept for the finding's identity and the scope of the run that saw it last: it suppresses the
+    finding only in runs of that scope, and only before `expires`. Returns the record. Raises StoreError, having
+    written nothing, when the finding is not an open finding of `repository` or `expires` is not after now.
+    """
+    accepted_at, expires_at = stamp(now or utc_now()), stamp(expires)
+    if expires_at <= accepted_at:
+        raise StoreError(f'the expiry {expires_at} is not after now ({accepted_at})')
+    with _transaction(store, accepted_at) as db:
+        row = db.execute("SELECT scope FROM findings WHERE id = ? AND repository = ? AND status = 'open'",
+                         (finding, repository)).fetchone()
+        if row is None:
+            raise StoreError(f'finding {finding} is not an open finding of this repository')
+        record = db.execute('INSERT INTO accepted_risks (finding_id, scope, actor, reason, accepted_at, expires_at) '
+                            'VALUES (?, ?, ?, ?, ?, ?)', (finding, row[0], actor, reason, accepted_at,
+                                                          expires_at)).lastrowid
+    return {'record': record, 'finding': finding, 'scope': row[0], 'actor': actor, 'reason': reason,
+            'accepted_at': accepted_at, 'expires_at': expires_at}
+
+
+def adopt_baseline(store: str, repository: str, run: int, scope: str, actor: str,
+                   now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Adopt recorded run `run` of `repository` as the baseline of `scope`, recording `actor` and the time.
+
+    Only a complete run of `scope` whose findings the store kept (runs recorded at schema version 2 or later)
+    can be adopted. It changes no stored finding. Returns the adoption. Raises StoreError, having written nothing,
+    otherwise.
+    """
+    adopted_at = stamp(now or utc_now())
+    with _transaction(store, adopted_at) as db:
+        row = db.execute('SELECT scope, complete, findings FROM runs WHERE id = ? AND repository = ?',
+                         (run, repository)).fetchone()
+        if row is None:
+            raise StoreError(f'run {run} is not a run of this repository')
+        if not row[1]:
+            raise StoreError(f'run {run} is not a complete run: only a full scan can be a baseline')
+        if row[0] != scope:
+            raise StoreError(f'run {run} has another scope (other rules or severity floor) than this scan')
+        if db.execute('SELECT count(*) FROM run_findings WHERE run_id = ?', (run,)).fetchone()[0] != row[2]:
+            raise StoreError(f'run {run} was recorded before the store kept each run\'s findings; '
+                             'record a new full scan and adopt it')
+        db.execute('INSERT INTO baselines (repository, scope, run_id, actor, adopted_at) VALUES (?, ?, ?, ?, ?)',
+                   (repository, scope, run, actor, adopted_at))
+    return {'run': run, 'findings': row[2], 'actor': actor, 'adopted_at': adopted_at}
+
+
+def decisions(store: str, repository: str, scope: str, complete: bool, findings: List[Dict[str, Any]],
+              now: Optional[datetime] = None) -> Tuple[Optional[int], List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    """What the store decided about a recorded run's findings: the baseline run, and each decided finding.
+
+    The baseline (the latest adopted run of `scope`) applies only to a complete run. Returns the baseline run
+    (or None) and (finding, decision) pairs, where the decision holds `accepted_risk` (the active record with
+    the latest expiry) and/or `baseline_run` (when the baseline run saw the finding). Expired records decide
+    nothing. An accepted risk decides a finding only when every finding of the run with the same path, tool,
+    rule id and fingerprint has one: occurrences are numbered in line order, so an added copy of an accepted
+    finding could otherwise take its number. Raises StoreError when the store can't be used.
+    """
+    when = stamp(now or utc_now())
+    keyed, risks, decided = identify(findings)[0], {}, []
+    with _transaction(store, when) as db:
+        baseline = db.execute('SELECT run_id FROM baselines WHERE repository = ? AND scope = ? ORDER BY id DESC '
+                              'LIMIT 1', (repository, scope)).fetchone() if complete else None
+        for key, f in keyed:
+            row = db.execute('SELECT id FROM findings WHERE repository = ? AND path = ? AND tool = ? AND rule_id = ? '
+                             'AND fingerprint = ? AND occurrence = ?', (repository, *key)).fetchone()
+            risk = row and db.execute(
+                'SELECT actor, reason, accepted_at, expires_at FROM accepted_risks WHERE finding_id = ? AND scope = ? '
+                'AND expires_at > ? ORDER BY expires_at DESC, id DESC LIMIT 1', (row[0], scope, when)).fetchone()
+            risks[key] = dict(zip(('actor', 'reason', 'accepted_at', 'expires_at'), risk)) if risk else None
+            in_baseline = row and baseline and db.execute(
+                'SELECT 1 FROM run_findings WHERE run_id = ? AND finding_id = ?', (baseline[0], row[0])).fetchone()
+            decided.append((key, f, {'baseline_run': baseline[0]} if in_baseline else {}))
+    unaccepted = {key[:4] for key, risk in risks.items() if risk is None}
+    for key, _, decision in decided:
+        if key[:4] not in unaccepted:
+            decision['accepted_risk'] = risks[key]
+    return (baseline[0] if baseline else None), [(f, decision) for _, f, decision in decided if decision]
+
+
+def open_findings(store: str, repository: str, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """Each open finding of `repository` with its age, due time and overdue status, at `now` (F-4.5).
+
+    A finding is due DEADLINE_DAYS of its priority after the time of the run that first saw it, and overdue once
+    that time has passed, unless an accepted risk of its scope is active. Age is in whole days.
+    """
+    moment = now or utc_now()
+    when = stamp(moment)
+    with _transaction(store, when) as db:
+        rows = db.execute(
+            'SELECT f.id, f.path, f.tool, f.rule_id, f.occurrence, f.priority, f.severity, f.start_line, '
+            'r.recorded_at, (SELECT a.expires_at FROM accepted_risks a WHERE a.finding_id = f.id AND a.scope = f.scope '
+            'AND a.expires_at > ? ORDER BY a.expires_at DESC LIMIT 1) FROM findings f JOIN runs r '
+            "ON r.id = f.first_seen_run WHERE f.repository = ? AND f.status = 'open' ORDER BY f.id",
+            (when, repository)).fetchall()
+    listed = []
+    for (finding, path, tool, rule_id, occurrence, priority, severity, line, first_seen, accepted_until) in rows:
+        due = parsed(first_seen) + timedelta(days=DEADLINE_DAYS.get(priority, min(DEADLINE_DAYS.values())))
+        listed.append({'id': finding, 'path': path, 'tool': tool, 'rule_id': rule_id, 'occurrence': occurrence,
+                       'priority': priority, 'severity': severity, 'start_line': line, 'first_seen_at': first_seen,
+                       'age_days': (moment - parsed(first_seen)).days, 'due_at': stamp(due),
+                       'overdue': moment > due and accepted_until is None, 'accepted_risk_until': accepted_until})
+    return listed
