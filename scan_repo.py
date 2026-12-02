@@ -866,7 +866,7 @@ def stored(args, result):
         summary = record_run(args.store, args.repository, scope, not (args.base or args.import_sarif),
                              result['findings'], [path for path, _ in result['left_out']])
     except StoreError as error:
-        print(f'error: cannot record the run in the store {log_safe(args.store)}, no result issued.\n'
+        print(f'error: cannot record the run in the store {log_safe(args.store)}, no result issued. '
               f'{log_safe(str(error))}', file=sys.stderr)
         return ERROR
     if summary['run'] is None:

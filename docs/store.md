@@ -22,7 +22,8 @@ scan_repo.py . --store findings.db --repository acme/web
   status 2.
 - `NAME` keeps repositories apart: the same path under two names is never the same finding. Scan one
   repository under one name.
-- A new store file is created with mode 600.
+- A new store file is created with mode 600 only when `FILE` does not exist. An existing file must
+  already be a sast-triage store; even a zero-length or one-byte file is refused unchanged.
 - One line on standard error says what the run changed, for example
   `store: run 3 recorded, 1 findings: 0 first seen, 0 reintroduced, 1 fixed.` The report on standard
   output and the `--json` document are the same as without `--store`.
@@ -75,12 +76,14 @@ row per run that changed it.
 ## Failures
 
 Each of these exits with status 2 and
-`error: cannot record the run in the store FILE, no result issued.`, followed by the reason, with no
-traceback. The store is left as it was, and no report, `--markdown` file or `--sarif` file is written:
+`error: cannot record the run in the store FILE, no result issued.`, followed by the reason on the
+same line, with no traceback. The store's bytes are unchanged, no run is recorded, and no report,
+`--markdown` file or `--sarif` file is written:
 
-- a file that is not a SQLite database, or one that is truncated or corrupt (`PRAGMA quick_check`);
+- any existing file that is not a sast-triage store, including zero-length, one-byte, two-byte and
+  random-byte files, or a foreign SQLite database (even one with no tables);
+- a store that is truncated or corrupt (`PRAGMA quick_check`);
 - a store from a newer schema version than this sast-triage supports;
-- a SQLite database that is not a sast-triage store;
 - a store another process is writing for more than 5 seconds (locked);
 - a store that can't be created or opened, such as one in a missing folder or a folder's name. No new
   file is left behind.

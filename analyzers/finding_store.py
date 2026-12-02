@@ -123,7 +123,7 @@ def record_run(store: str, repository: str, scope: str, complete: bool, findings
         db = sqlite3.connect(store, timeout=LOCK_TIMEOUT, isolation_level=None)
         db.execute('BEGIN IMMEDIATE')
         try:
-            _check(db)
+            _check(db, created)
             _migrate(db, run['stamp'])
             summary = _record(db, run)
             db.execute('COMMIT')
@@ -144,7 +144,7 @@ def record_run(store: str, repository: str, scope: str, complete: bool, findings
     return summary
 
 
-def _check(db: sqlite3.Connection) -> None:
+def _check(db: sqlite3.Connection, created: bool) -> None:
     """A store SQLite reads as intact, at this schema version or an older one, and a sast-triage store."""
     problems = [row[0] for row in db.execute('PRAGMA quick_check')]
     if problems != ['ok']:
@@ -153,7 +153,8 @@ def _check(db: sqlite3.Connection) -> None:
     if version > SCHEMA_VERSION:
         raise sqlite3.DatabaseError(f'schema version {version} is newer than this sast-triage supports '
                                     f'({SCHEMA_VERSION}); use the newer sast-triage that wrote it')
-    if version == 0 and db.execute('SELECT count(*) FROM sqlite_master').fetchone()[0]:
+    # SQLite accepts empty and even one-byte files as new databases. Only a file we created is new.
+    if version == 0 and not created:
         raise sqlite3.DatabaseError('the file is a SQLite database but not a sast-triage store')
 
 
