@@ -206,10 +206,10 @@ def truncated(path):
     path.write_bytes(data[:len(data) // 2])
 
 
-def newer(path):
+def versioned(path, version=SCHEMA_VERSION + 1):
     valid_store(path)
     with closing(sqlite3.connect(path)) as db:
-        db.execute(f'PRAGMA user_version = {SCHEMA_VERSION + 1}')
+        db.execute(f'PRAGMA user_version = {version}')
 
 
 def foreign(path):
@@ -236,7 +236,11 @@ INVALID_STORES = [
     pytest.param(lambda path: path.write_bytes(b'\x00'), 'not a sast-triage store', id='null-byte'),
     (corrupt, 'file is not a database'),
     (truncated, 'malformed'),
-    (newer, f'schema version {SCHEMA_VERSION + 1} is newer'),
+    (versioned, f'schema version {SCHEMA_VERSION + 1} is newer'),
+    *(pytest.param(lambda path, version=version: versioned(path, version), 'not a sast-triage store',
+                   id=f'version-{version}') for version in (-1, -2147483648, 0)),
+    pytest.param(lambda path: versioned(path, 2147483647), 'schema version 2147483647 is newer',
+                 id='maximum-version'),
     (foreign, 'not a sast-triage store'),
     (empty_sqlite, 'not a sast-triage store'),
 ]
