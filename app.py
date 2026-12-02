@@ -558,6 +558,95 @@ def _run_reserved_scan(*args, **kwargs):
 
 from job_payload import pr_job, identifier as queue_identifier, sha as queue_sha, branch as queue_branch
 
+
+def rerequest_scan_jobs(event, token):
+    """Resolve a signed re-request to current PR contexts, including fork heads."""
+    owner, repo = event['base_owner'], event['base_repo']
+    jobs = {}
+    for page in range(1, 3):
+        rows = _get_json(f"{GITHUB_API}/repos/{owner}/{repo}/commits/{event['head_sha']}/pulls",
+                         token, params={'per_page': 100, 'page': page},
+                         install_id=event['installation_id'])
+        if not isinstance(rows, list):
+            raise ValueError('Malformed PR enumeration')
+        for pr in rows:
+            job = pr_job(pr, pr['number'], event['installation_id'])
+            if (job['base_owner'], job['base_repo']) != (owner, repo):
+                raise ValueError('PR enumeration escaped requested scope')
+            if job['head_sha'] != event['head_sha'] or pr['state'] != 'open':
+                continue
+            job['rerequest_event'] = event['rerequest_event']
+            jobs[job['pr']] = job
+            if len(jobs) > 100:
+                raise OverflowError('Re-request exceeds bounded queue fanout')
+        if len(rows) < 100:
+            if not jobs:
+                raise ValueError('No current PR for requested commit')
+            return list(jobs.values())
+    raise OverflowError('Re-request enumeration exceeded bound')
+
+
+def run_local_rerequest(jobs, token):
+    """Hold one existing scan slot throughout sequential PR scans."""
+    try:
+        for job in jobs:
+            owner, repo, check_id = create_check_in_progress_with_fallback(
+                job['base_owner'], job['base_repo'], job['head_owner'], job['head_repo'],
+                job['head_sha'], CHECK_NAME, f'{CHECK_NAME} results', 'Scanning…',
+                token, job['installation_id'])
+            run_semgrep_pipeline(job['base_owner'], job['base_repo'], job['head_owner'],
+                job['head_repo'], job['pr'], job['head_sha'], job['installation_id'],
+                owner, repo, check_id, token, base_sha=job['base_sha'])
+    finally:
+        SCAN_SLOTS.release()
+
+
+def handle_rerequest(payload, event_name, delivery, background):
+    if payload.get('action') != 'rerequested':
+        return {'ok': True, 'ignored': payload.get('action')}
+    if not APP_ID:
+        raise HTTPException(503, 'App identity is not configured')
+    try:
+        check = payload[event_name]
+        if str(check['app']['id']) != APP_ID:
+            return {'ok': True, 'ignored': 'another app'}
+        if event_name == 'check_run' and check['name'] != CHECK_NAME:
+            return {'ok': True, 'ignored': 'another check'}
+        repository = payload['repository']
+        installation = payload['installation']['id']
+        if type(installation) is not int or installation <= 0:
+            raise ValueError('Invalid installation')
+        event = {'kind': 'check_rerequest',
+                 'base_owner': queue_identifier(repository['owner']['login']),
+                 'base_repo': queue_identifier(repository['name']),
+                 'installation_id': installation, 'head_sha': queue_sha(check['head_sha']),
+                 'rerequest_event': hashlib.sha256(delivery.encode()).hexdigest()}
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, 'Malformed check re-request')
+    if ALLOWED_REPOSITORY and f"{event['base_owner']}/{event['base_repo']}" != ALLOWED_REPOSITORY:
+        raise HTTPException(403, 'Repository is outside configured scope')
+    if ALLOWED_INSTALLATION_ID and installation != ALLOWED_INSTALLATION_ID:
+        raise HTTPException(403, 'Installation is outside configured scope')
+    if MODE == 'durable':
+        from job_store import JobStore
+        try:
+            key, created = JobStore(JOB_DB).enqueue(event)
+        except OverflowError:
+            raise HTTPException(503, 'Queue full; redeliver later')
+        return {'ok': True, 'queued': created, 'job_id': key, 'head': event['head_sha']}
+    if not SCAN_SLOTS.acquire(blocking=False):
+        raise HTTPException(503, 'Scanner busy; retry delivery later')
+    try:
+        token = _get_installation_token(installation)
+        # Lookup errors remain HTTP errors, before acknowledging the delivery.
+        jobs = rerequest_scan_jobs(event, token)
+    except Exception as error:
+        SCAN_SLOTS.release()
+        log.error('re-request failed error_type=%s', type(error).__name__)
+        raise HTTPException(502, 'Check re-request failed')
+    background.add_task(run_local_rerequest, jobs, token)
+    return {'ok': True, 'event': event_name, 'action': 'rerequested', 'head': event['head_sha']}
+
 # ---------------- Startup / Health ----------------
 @app.get("/health", include_in_schema=False)
 def health() -> Dict[str, Any]:
@@ -612,6 +701,9 @@ async def webhook(
 
     if x_github_event == "ping":
         return {"ok": True, "pong": True}
+
+    if x_github_event in {'check_run', 'check_suite'}:
+        return handle_rerequest(payload, x_github_event, x_github_delivery, background)
 
     if x_github_event == 'push' and MODE == 'durable':
         try:
