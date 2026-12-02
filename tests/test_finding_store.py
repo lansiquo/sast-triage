@@ -160,15 +160,17 @@ def test_a_fixed_finding_seen_again_is_reintroduced_and_keeps_first_seen(tmp_pat
 def test_a_new_store_records_its_schema_version_and_migration(tmp_path):
     store = tmp_path / 'findings.db'
     record_run(str(store), 'acme/web', SCOPE, True, [], now=DAY[1])
-    assert rows(str(store), 'PRAGMA user_version') == [(SCHEMA_VERSION,)] == [(2,)]
+    assert rows(str(store), 'PRAGMA user_version') == [(SCHEMA_VERSION,)] == [(3,)]
     assert rows(str(store), 'SELECT version, applied_at FROM schema_migrations') == [(1, '2026-12-02T00:00:00Z'),
-                                                                                      (2, '2026-12-02T00:00:00Z')]
+                                                                                      (2, '2026-12-02T00:00:00Z'),
+                                                                                      (3, '2026-12-02T00:00:00Z')]
     columns = {table: [row[1] for row in rows(str(store), f'PRAGMA table_info({table})')]
                for table in ('schema_migrations', 'runs', 'findings', 'finding_events', 'run_findings',
                              'accepted_risks', 'baselines')}
     assert columns == {
         'schema_migrations': ['version', 'applied_at'],
-        'runs': ['id', 'repository', 'scope', 'complete', 'run_key', 'recorded_at', 'findings', 'unidentified'],
+        'runs': ['id', 'repository', 'scope', 'complete', 'run_key', 'recorded_at', 'findings', 'unidentified',
+                 'recorded_schema'],
         'findings': ['id', 'repository', 'path', 'tool', 'rule_id', 'fingerprint', 'occurrence', 'status', 'scope',
                      'first_seen_run', 'last_seen_run', 'severity', 'priority', 'cwe', 'start_line', 'end_line'],
         'finding_events': ['finding_id', 'run_id', 'event'],
@@ -246,7 +248,7 @@ INVALID_STORES = [
 ]
 
 
-@pytest.mark.parametrize('make, reason', INVALID_STORES + [(empty_text, 'cannot use the store')])
+@pytest.mark.parametrize('make, reason', INVALID_STORES + [(empty_text, 'cannot use this store')])
 def test_a_corrupt_truncated_newer_foreign_or_unopenable_store_fails_closed(tmp_path, make, reason):
     store = tmp_path / 'findings.db'
     make(store)
@@ -609,7 +611,7 @@ STORE_ACTIONS = [accepting()[4:], ['--adopt-baseline', '1', '--actor', 'bob'], [
 STORED_COLUMNS = {
     'schema_migrations': {'version': 'positive', 'applied_at': 'time'},
     'runs': dict(id='positive', repository='text', scope='text', complete='boolean', run_key='digest',
-                 recorded_at='time', findings='count', unidentified='count'),
+                 recorded_at='time', findings='count', unidentified='count', recorded_schema='schema'),
     'findings': dict(id='positive', repository='text', path='text', tool='empty-text', rule_id='text',
                      fingerprint='text', occurrence='positive', status='status', scope='text',
                      first_seen_run='positive', last_seen_run='positive', severity='severity?', priority='priority?',
@@ -634,13 +636,16 @@ def stored_corruptions():
                 cases += [('negative', -1), ('fraction', 1.5), ('overflow', 1e100), ('unknown', 'unknown')]
             if kind.startswith('positive'):
                 cases.append(('zero', 0))
-            if kind in ('status', 'event', 'severity?', 'priority?', 'digest', 'time'):
+            if kind in ('status', 'event', 'severity?', 'priority?', 'digest', 'time', 'schema'):
                 cases.append(('unknown', 'unknown'))
             if kind == 'boolean':
                 cases.append(('two', 2))
             if kind == 'time':
-                cases += [('not-padded', '2026-1-1T00:00:00Z'), ('not-a-date', '2026-02-30T00:00:00Z'),
-                          ('overflow-date', '9999-12-31T23:59:59Z')]
+                cases += [('not-padded', '2026-1-1T00:00:00Z'), ('not-a-date', '2026-02-30T00:00:00Z')]
+                if table == 'runs':
+                    cases.append(('overflow-date', '9999-12-31T23:59:59Z'))
+            if kind == 'schema':
+                cases += [('zero', 0), ('future', 99)]
             for name, value in cases:
                 yield pytest.param(table, column, name, value, id=f'{table}.{column}-{name}')
 
@@ -662,7 +667,7 @@ def damage_column(store, table, column, damage, value):
 @pytest.mark.parametrize('table,column,damage,value', list(stored_corruptions()))
 def test_malformed_stored_values_refuse_every_command(tmp_path, clock, capsys, monkeypatch,
                                                       action, table, column, damage, value):
-    root = work_tree(tmp_path / 'repo', {})
+    root = work_tree(tmp_path / 'repo', {'app.py': 'x = 1'})
     store = tmp_path / 'findings.db'
     scope = f'{scan_repo.SCAN_SCOPE}, severity floor none'
     record_run(str(store), 'acme/web', scope, True, [finding()], now=DAY[0])
@@ -774,19 +779,19 @@ def test_fake_clock_covers_just_before_at_and_after_each_deadline(tmp_path, prio
             '2026-12-01T00:00:00Z', stamp(due), overdue, age)
 
 
-def test_an_accepted_risk_is_not_overdue_an_unknown_priority_gets_the_shortest_deadline_and_fixed_is_not_listed(
+def test_an_accepted_risk_is_not_overdue_a_missing_priority_gets_the_shortest_deadline_and_fixed_is_not_listed(
         tmp_path):
     store = str(tmp_path / 'findings.db')
-    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority='P9'), finding('gone.py')],
+    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority=None), finding('gone.py')],
                now=DAY[0])
-    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority='P9')], now=DAY[1])
+    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority=None)], now=DAY[1])
     accept_risk(store, 'acme/web', 1, 'alice', 'reason', DAY[0] + timedelta(days=30), now=DAY[1])
     listed = open_findings(store, 'acme/web', now=DAY[0] + timedelta(days=8))
     assert [(f['path'], f['due_at'], f['overdue'], f['accepted_risk_until']) for f in listed] == [
         ('app.py', '2026-12-08T00:00:00Z', False, '2026-12-31T00:00:00Z'),
         ('odd.py', '2026-12-08T00:00:00Z', True, None)]
     # A reintroduced finding keeps its first-seen time, so its age counts from then.
-    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority='P9'), finding('gone.py')],
+    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority=None), finding('gone.py')],
                now=DAY[2])
     assert [(f['path'], f['first_seen_at'], f['age_days'], f['overdue'])
             for f in open_findings(store, 'acme/web', now=DAY[0] + timedelta(days=8)) if f['path'] == 'gone.py'] == [
@@ -837,10 +842,11 @@ def test_a_store_written_by_schema_version_1_code_migrates_forward(tmp_path):
         adopt_baseline(str(store), 'acme/web', 2, SCOPE, 'bob', now=DAY[2])
     assert rows(str(store), 'PRAGMA user_version') == [(1,)]
     accept_risk(str(store), 'acme/web', 2, 'alice', 'reason', DAY[8], now=DAY[2])
-    assert rows(str(store), 'PRAGMA user_version') == [(2,)]
+    assert rows(str(store), 'PRAGMA user_version') == [(3,)]
     assert rows(str(store), 'SELECT version, applied_at FROM schema_migrations') == [
-        (1, '2026-12-01T00:00:00Z'), (2, '2026-12-03T00:00:00Z')]
-    assert {table: rows(str(store), f'SELECT * FROM {table}') for table in history} == history
+        (1, '2026-12-01T00:00:00Z'), (2, '2026-12-03T00:00:00Z'), (3, '2026-12-03T00:00:00Z')]
+    assert {table: [row[:len(history[table][0])] for row in rows(str(store), f'SELECT * FROM {table}')]
+            for table in history} == history
     lib = finding('lib.py', 'py-dangerous-eval', priority='P2')
     assert record_run(str(store), 'acme/web', SCOPE, True, [lib], now=DAY[3])['run'] is None   # a replay
     assert record_run(str(store), 'acme/web', SCOPE, True, [lib, finding('new.py')], now=DAY[3])['run'] == 3
@@ -856,7 +862,7 @@ def test_a_store_written_by_schema_version_1_code_migrates_forward(tmp_path):
 @pytest.mark.parametrize('migrated', [False, True])
 @pytest.mark.parametrize('when', [DAY[0], DAY[2]])
 def test_old_runs_cannot_be_baselines_even_when_empty(tmp_path, clock, capsys, count, migrated, when):
-    root = work_tree(tmp_path / 'repo', {})
+    root = work_tree(tmp_path / 'repo', {'app.py': 'x = 1'})
     store = tmp_path / 'findings.db'
     scope = f'{scan_repo.SCAN_SCOPE}, severity floor none'
     with closing(sqlite3.connect(store)) as db:

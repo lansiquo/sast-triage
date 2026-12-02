@@ -20,12 +20,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 LOCK_TIMEOUT = 5.0   # seconds to wait for another process that is writing the store
 NO_TOOL = ''         # sast-triage's own scan sets no tool; SQLite never matches NULL in a unique key
 STAMP = '%Y-%m-%dT%H:%M:%SZ'   # every stored time: UTC, to the second, so text order is time order
 # Days from a finding's first-seen time to its due time, by priority (F-4.5). docs/store.md shows this table.
-# A finding with any other priority gets the shortest deadline.
+# A finding with no priority gets the shortest deadline; unknown stored priorities are refused.
 DEADLINE_DAYS = {'P1': 7, 'P2': 30, 'P3': 90}
 
 # Each schema version's forward migration, applied in order from the store's PRAGMA user_version.
@@ -92,7 +92,30 @@ MIGRATIONS = {
             actor TEXT NOT NULL,
             adopted_at TEXT NOT NULL)''',
     ),
+    3: (
+        # A count of zero cannot prove that a run kept its finding list.
+        'ALTER TABLE runs ADD COLUMN recorded_schema INTEGER NOT NULL DEFAULT 1',
+    ),
 }
+
+# Supported persisted values. SQLite affinity and constraints alone do not validate this contract.
+STORED_COLUMNS = {
+    'schema_migrations': dict(version='positive', applied_at='time'),
+    'runs': dict(id='positive', repository='text', scope='text', complete='boolean', run_key='digest',
+                 recorded_at='run-time', findings='count', unidentified='count'),
+    'findings': dict(id='positive', repository='text', path='text', tool='empty-text', rule_id='text',
+                     fingerprint='text', occurrence='positive', status='status', scope='text',
+                     first_seen_run='positive', last_seen_run='positive', severity='severity?', priority='priority?',
+                     cwe='text?', start_line='positive?', end_line='positive?'),
+    'finding_events': dict(finding_id='positive', run_id='positive', event='event'),
+    'run_findings': dict(run_id='positive', finding_id='positive'),
+    'accepted_risks': dict(id='positive', finding_id='positive', scope='text', actor='text', reason='text',
+                           accepted_at='time', expires_at='time'),
+    'baselines': dict(id='positive', repository='text', scope='text', run_id='positive', actor='text', adopted_at='time'),
+}
+STORED_CHOICES = {'boolean': (0, 1), 'status': ('open', 'fixed'), 'event': ('first_seen', 'fixed', 'reintroduced'),
+                  'severity': ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL'), 'priority': tuple(DEADLINE_DAYS),
+                  'schema': tuple(MIGRATIONS)}
 
 
 class StoreError(Exception):
@@ -185,6 +208,8 @@ def _transaction(store: str, when: str, create: bool = False):
         db.execute('BEGIN IMMEDIATE')
         try:
             _check(db, created)
+            if not created:
+                _read_store(db)
             _migrate(db, when)
             yield db
             db.execute('COMMIT')
@@ -201,7 +226,7 @@ def _transaction(store: str, when: str, create: bool = False):
                 os.unlink(store)
             except OSError:
                 pass
-        raise StoreError(f'cannot use the store: {getattr(error, "strerror", None) or error}') from None
+        raise StoreError(f'cannot use this store: {getattr(error, "strerror", None) or error}') from None
     finally:
         if db is not None:
             db.close()
@@ -227,8 +252,68 @@ def _migrate(db: sqlite3.Connection, stamp: str) -> None:
     for target in range(version + 1, SCHEMA_VERSION + 1):
         for statement in MIGRATIONS[target]:
             db.execute(statement)
+        if target == 3 and version == 2:
+            # Old draft stores have no per-run provenance. Keep runs with positive evidence;
+            # an empty run at/before migration time is ambiguous and needs a fresh full scan.
+            db.execute('UPDATE runs SET recorded_schema = 2 WHERE id IN (SELECT run_id FROM run_findings) '
+                       'OR recorded_at > (SELECT applied_at FROM schema_migrations WHERE version = 2)')
         db.execute('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', (target, stamp))
         db.execute(f'PRAGMA user_version = {target}')
+
+
+def _stored_value(value, kind) -> bool:
+    if kind.endswith('?'):
+        if value is None:
+            return True
+        kind = kind[:-1]
+    if kind in ('positive', 'count', 'boolean', 'schema'):
+        return (type(value) is int and (value in STORED_CHOICES[kind] if kind in STORED_CHOICES
+                                       else (1 if kind == 'positive' else 0) <= value < 2**63 - 1))
+    if not isinstance(value, str):
+        return False
+    if kind in STORED_CHOICES:
+        return value in STORED_CHOICES[kind]
+    if kind in ('time', 'run-time'):
+        moment = parsed(value)
+        if kind == 'run-time':
+            moment + timedelta(days=max(DEADLINE_DAYS.values()))  # listing must be able to compute its due time
+        return stamp(moment) == value
+    if kind == 'digest':
+        return len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+    return kind == 'empty-text' or bool(value.strip())
+
+
+def _read_store(db: sqlite3.Connection) -> None:
+    """Validate persisted data before any interpretation or write; only stored-input errors are translated here."""
+    try:
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        for table, fields in STORED_COLUMNS.items():
+            if version == 1 and table in ('run_findings', 'accepted_risks', 'baselines'):
+                continue
+            fields = dict(fields)
+            if table == 'runs' and version >= 3:
+                fields['recorded_schema'] = 'schema'
+            for row in db.execute(f'SELECT {", ".join(fields)} FROM {table}'):
+                if not all(_stored_value(value, kind) for value, kind in zip(row, fields.values())):
+                    raise ValueError('invalid stored value')
+        migrations = db.execute('SELECT version FROM schema_migrations ORDER BY version').fetchall()
+        if migrations != [(v,) for v in range(1, version + 1)]:
+            raise ValueError('missing migration history')
+        references = [('findings', 'first_seen_run', 'runs'), ('findings', 'last_seen_run', 'runs'),
+                      ('finding_events', 'finding_id', 'findings'), ('finding_events', 'run_id', 'runs')]
+        if version >= 2:
+            references += [('run_findings', 'run_id', 'runs'), ('run_findings', 'finding_id', 'findings'),
+                           ('accepted_risks', 'finding_id', 'findings'), ('baselines', 'run_id', 'runs')]
+        for table, column, target in references:
+            if db.execute(f'SELECT 1 FROM {table} a LEFT JOIN {target} b ON a.{column} = b.id '
+                          'WHERE b.id IS NULL').fetchone():
+                raise ValueError('missing referenced row')
+        if db.execute('SELECT 1 FROM findings WHERE end_line < start_line').fetchone():
+            raise ValueError('invalid line range')
+        if version >= 2 and db.execute('SELECT 1 FROM accepted_risks WHERE expires_at <= accepted_at').fetchone():
+            raise ValueError('invalid expiry')
+    except (sqlite3.Error, ValueError, TypeError, OverflowError):
+        raise sqlite3.DatabaseError('unreadable stored data') from None
 
 
 def _record(db: sqlite3.Connection, run: Dict[str, Any]) -> Dict[str, Any]:
@@ -240,9 +325,9 @@ def _record(db: sqlite3.Connection, run: Dict[str, Any]) -> Dict[str, Any]:
                         (repository, scope)).fetchone()
     if latest and latest[0] == run['key']:
         return summary   # a replay of the latest run
-    run_id = db.execute('INSERT INTO runs (repository, scope, complete, run_key, recorded_at, findings, unidentified) '
-                        'VALUES (?, ?, ?, ?, ?, ?, ?)', (repository, scope, int(run['complete']), run['key'],
-                                                         run['stamp'], len(keyed), run['unidentified'])).lastrowid
+    run_id = db.execute('INSERT INTO runs (repository, scope, complete, run_key, recorded_at, findings, unidentified, '
+                        'recorded_schema) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (repository, scope, int(run['complete']), run['key'],
+                                                         run['stamp'], len(keyed), run['unidentified'], SCHEMA_VERSION)).lastrowid
     summary['run'] = run_id
     for key, f in keyed:
         row = db.execute('SELECT id, status FROM findings WHERE repository = ? AND path = ? AND tool = ? '
@@ -325,7 +410,7 @@ def adopt_baseline(store: str, repository: str, run: int, scope: str, actor: str
     """
     adopted_at = stamp(now or utc_now())
     with _transaction(store, adopted_at) as db:
-        row = db.execute('SELECT scope, complete, findings FROM runs WHERE id = ? AND repository = ?',
+        row = db.execute('SELECT scope, complete, findings, recorded_schema FROM runs WHERE id = ? AND repository = ?',
                          (run, repository)).fetchone()
         if row is None:
             raise StoreError(f'run {run} is not a run of this repository')
@@ -333,7 +418,7 @@ def adopt_baseline(store: str, repository: str, run: int, scope: str, actor: str
             raise StoreError(f'run {run} is not a complete run: only a full scan can be a baseline')
         if row[0] != scope:
             raise StoreError(f'run {run} has another scope (other rules or severity floor) than this scan')
-        if db.execute('SELECT count(*) FROM run_findings WHERE run_id = ?', (run,)).fetchone()[0] != row[2]:
+        if row[3] < 2 or db.execute('SELECT count(*) FROM run_findings WHERE run_id = ?', (run,)).fetchone()[0] != row[2]:
             raise StoreError(f'run {run} was recorded before the store kept each run\'s findings; '
                              'record a new full scan and adopt it')
         db.execute('INSERT INTO baselines (repository, scope, run_id, actor, adopted_at) VALUES (?, ?, ?, ?, ?)',
