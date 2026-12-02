@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def finding(path='app.py', rule_id='py-eval', fingerprint='a' * 16, start_line=3
 
 
 def rows(store, sql, *args):
-    with sqlite3.connect(store) as db:
+    with closing(sqlite3.connect(store)) as db:
         return db.execute(sql, args).fetchall()
 
 
@@ -197,12 +198,12 @@ def truncated(path):
 
 def newer(path):
     valid_store(path)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db:
         db.execute(f'PRAGMA user_version = {SCHEMA_VERSION + 1}')
 
 
 def foreign(path):
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db:
         db.execute('CREATE TABLE notes (text TEXT)')
 
 
