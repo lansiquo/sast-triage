@@ -102,7 +102,7 @@ MIGRATIONS = {
 STORED_COLUMNS = {
     'schema_migrations': dict(version='positive', applied_at='time'),
     'runs': dict(id='positive', repository='text', scope='text', complete='boolean', run_key='digest',
-                 recorded_at='run-time', findings='count', unidentified='count'),
+                 recorded_at='time', findings='count', unidentified='count'),
     'findings': dict(id='positive', repository='text', path='text', tool='empty-text', rule_id='text',
                      fingerprint='text', occurrence='positive', status='status', scope='text',
                      first_seen_run='positive', last_seen_run='positive', severity='severity?', priority='priority?',
@@ -253,10 +253,9 @@ def _migrate(db: sqlite3.Connection, stamp: str) -> None:
         for statement in MIGRATIONS[target]:
             db.execute(statement)
         if target == 3 and version == 2:
-            # Old draft stores have no per-run provenance. Keep runs with positive evidence;
-            # an empty run at/before migration time is ambiguous and needs a fresh full scan.
-            db.execute('UPDATE runs SET recorded_schema = 2 WHERE id IN (SELECT run_id FROM run_findings) '
-                       'OR recorded_at > (SELECT applied_at FROM schema_migrations WHERE version = 2)')
+            # Old draft stores have no per-run provenance. Membership proves the run used v2;
+            # an empty run is ambiguous, regardless of clock order, and needs a fresh full scan.
+            db.execute('UPDATE runs SET recorded_schema = 2 WHERE id IN (SELECT run_id FROM run_findings)')
         db.execute('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', (target, stamp))
         db.execute(f'PRAGMA user_version = {target}')
 
@@ -273,14 +272,12 @@ def _stored_value(value, kind) -> bool:
         return False
     if kind in STORED_CHOICES:
         return value in STORED_CHOICES[kind]
-    if kind in ('time', 'run-time'):
+    if kind == 'time':
         moment = parsed(value)
-        if kind == 'run-time':
-            moment + timedelta(days=max(DEADLINE_DAYS.values()))  # listing must be able to compute its due time
         return stamp(moment) == value
     if kind == 'digest':
         return len(value) == 64 and all(c in '0123456789abcdef' for c in value)
-    return kind == 'empty-text' or bool(value.strip())
+    return (kind == 'empty-text' and value == '') or bool(value.strip())
 
 
 def _read_store(db: sqlite3.Connection) -> None:
@@ -310,8 +307,14 @@ def _read_store(db: sqlite3.Connection) -> None:
                 raise ValueError('missing referenced row')
         if db.execute('SELECT 1 FROM findings WHERE end_line < start_line').fetchone():
             raise ValueError('invalid line range')
+        for first_seen, priority in db.execute('SELECT r.recorded_at, f.priority FROM findings f '
+                                               'JOIN runs r ON r.id = f.first_seen_run'):
+            parsed(first_seen) + timedelta(days=DEADLINE_DAYS.get(priority, min(DEADLINE_DAYS.values())))
         if version >= 2 and db.execute('SELECT 1 FROM accepted_risks WHERE expires_at <= accepted_at').fetchone():
             raise ValueError('invalid expiry')
+        if version >= 3 and db.execute('SELECT 1 FROM runs r WHERE recorded_schema >= 2 AND findings != '
+                                       '(SELECT count(*) FROM run_findings WHERE run_id = r.id)').fetchone():
+            raise ValueError('inconsistent finding count')
     except (sqlite3.Error, ValueError, TypeError, OverflowError):
         raise sqlite3.DatabaseError('unreadable stored data') from None
 
@@ -321,9 +324,10 @@ def _record(db: sqlite3.Connection, run: Dict[str, Any]) -> Dict[str, Any]:
     repository, scope, keyed = run['repository'], run['scope'], run['keyed']
     summary = {'run': None, 'new': 0, 'seen': len(keyed), 'fixed': 0, 'reintroduced': 0,
                'unidentified': run['unidentified']}
-    latest = db.execute('SELECT run_key FROM runs WHERE repository = ? AND scope = ? ORDER BY id DESC LIMIT 1',
+    latest = db.execute('SELECT run_key, recorded_schema, findings FROM runs WHERE repository = ? AND scope = ? '
+                        'ORDER BY id DESC LIMIT 1',
                         (repository, scope)).fetchone()
-    if latest and latest[0] == run['key']:
+    if latest and latest[0] == run['key'] and (latest[1] >= 2 or latest[2] != 0):
         return summary   # a replay of the latest run
     run_id = db.execute('INSERT INTO runs (repository, scope, complete, run_key, recorded_at, findings, unidentified, '
                         'recorded_schema) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', (repository, scope, int(run['complete']), run['key'],

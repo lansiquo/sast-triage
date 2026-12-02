@@ -127,7 +127,11 @@ scan_repo.py . --store findings.db --repository acme/web --adopt-baseline 4 --ac
 - Only a complete run (a full scan) of the scope of this scan, the current rules and severity floor,
   can be adopted. A `--base` scan, an imported report, a run under other rules or another severity
   floor, or another repository's run is refused. So is a run recorded before schema version 2, which
-  did not keep the list of its findings: record a new full scan and adopt it.
+  did not keep the list of its findings, even when it had zero findings. The refusal says
+  `run RUN was recorded before the store kept each run's findings; record a new full scan and adopt it`.
+  Schema version 3 records each new run's format explicitly. An empty run in an existing version-2
+  draft store has no proof of its format and is also refused; a fresh full scan records a new run
+  instead of replaying that ambiguous empty run. No timestamp comparison guesses its format.
 - After adopting a complete run, a full scan reports a finding the baseline run saw as pre-existing,
   with `baseline_run` in `--json` and `(in the baseline, run 4)` on its report line, so only an
   additional finding is new. The report says
@@ -153,7 +157,8 @@ was first seen:
 | P3 | 90 |
 
 The table is `DEADLINE_DAYS` in `analyzers/finding_store.py`, and a test checks that both agree. A
-finding with any other priority gets the shortest deadline. A finding is overdue once its due time has
+finding with no priority gets the shortest deadline; an unknown priority string makes the store
+unusable. A finding is overdue once its due time has
 passed: at the due time exactly it is not yet overdue. A finding with an active accepted risk is not
 overdue. A reintroduced finding keeps its first-seen time, so its age counts from then. For example:
 
@@ -178,6 +183,11 @@ same line, with no traceback. The store's bytes are unchanged, no run is recorde
 - a store that is truncated or corrupt (`PRAGMA quick_check`);
 - a store with an unknown schema version, including a negative version or a newer version than this
   sast-triage supports;
+- unreadable stored data: missing columns or referenced rows, missing required values, wrong types,
+  noncanonical or impossible UTC timestamps, dates whose due time would overflow, unknown status,
+  priority or severity strings, invalid numeric ranges, reversed line ranges or invalid expiry order.
+  All commands validate stored data before any migration or write and use the same
+  `cannot use this store: unreadable stored data` reason. Optional NULL metadata remains supported;
 - a store another process is writing for more than 5 seconds (locked);
 - a store that can't be created or opened, such as one in a missing folder or a folder's name. No new
   file is left behind. `--accept-risk`, `--adopt-baseline` and `--list-findings` never create a store.
@@ -197,15 +207,18 @@ Paths and rule IDs are stored in full, however long.
 
 ## Schema
 
-The schema version is SQLite's `PRAGMA user_version`, now 2. Each forward migration runs in order from
+The schema version is SQLite's `PRAGMA user_version`, now 3. Each forward migration runs in order from
 the store's version, in the same transaction as the run or decision, and is recorded in
-`schema_migrations` with the time it was applied. A store of version 1 is migrated to version 2 the
-first time this version uses it; its runs, findings and events are kept as they were.
+`schema_migrations` with the time it was applied. Stores of versions 1 and 2 migrate forward on first
+use, preserving their history. Version 3 adds `runs.recorded_schema`: old runs default to 1, and
+existing version-2 runs with stored finding membership are marked 2. New runs record their schema
+version directly. Empty old runs remain unproven, including when migration and recording share a
+timestamp or the clock moves backwards.
 
 | Table | Holds |
 |---|---|
 | `schema_migrations` | `version`, `applied_at` |
-| `runs` | `id`, `repository`, `scope`, `complete`, `run_key` (a digest of what the run saw), `recorded_at`, `findings`, `unidentified` |
+| `runs` | `id`, `repository`, `scope`, `complete`, `run_key` (a digest of what the run saw), `recorded_at`, `findings`, `unidentified`, `recorded_schema` (version 3) |
 | `findings` | `id`, the identity (`repository`, `path`, `tool`, `rule_id`, `fingerprint`, `occurrence`, unique together), `status` (`open` or `fixed`), `scope` of the run that saw it last, `first_seen_run`, `last_seen_run`, and the latest `severity`, `priority`, `cwe`, `start_line`, `end_line` |
 | `finding_events` | `finding_id`, `run_id`, `event` (`first_seen`, `fixed` or `reintroduced`) |
 | `run_findings` | `run_id`, `finding_id`: each finding a run saw (version 2) |

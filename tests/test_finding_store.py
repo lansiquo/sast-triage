@@ -632,6 +632,8 @@ def stored_corruptions():
                 cases.append(('null', None))
             if kind != 'empty-text':
                 cases += [('empty', ''), ('blank', ' ')]
+            else:
+                cases.append(('blank', ' '))
             if kind.rstrip('?') in ('positive', 'count', 'boolean'):
                 cases += [('negative', -1), ('fraction', 1.5), ('overflow', 1e100), ('unknown', 'unknown')]
             if kind.startswith('positive'):
@@ -648,10 +650,27 @@ def stored_corruptions():
                 cases += [('zero', 0), ('future', 99)]
             for name, value in cases:
                 yield pytest.param(table, column, name, value, id=f'{table}.{column}-{name}')
+    for name, sql in [
+        ('missing-migration', 'DELETE FROM schema_migrations WHERE version = 2'),
+        ('missing-first-run', 'UPDATE findings SET first_seen_run = 999'),
+        ('reversed-lines', 'UPDATE findings SET start_line = 4, end_line = 3'),
+        ('wrong-count', 'UPDATE runs SET findings = 0'),
+        ('reversed-expiry', "UPDATE accepted_risks SET expires_at = '2026-12-01T00:00:00Z'"),
+        ('equal-expiry', "UPDATE accepted_risks SET expires_at = accepted_at"),
+        ('combined-unknown', "UPDATE findings SET priority = 'P9', severity = NULL, start_line = 0; "
+                              "UPDATE runs SET recorded_at = 'unknown', unidentified = -1"),
+        ('combined-blank', "UPDATE findings SET priority = '', status = ' '; UPDATE runs SET recorded_at = ''"),
+        ('undecodable-text', "UPDATE runs SET recorded_at = CAST(X'80' AS TEXT)"),
+    ]:
+        yield pytest.param(None, None, 'sql', sql, id=name)
 
 
 def damage_column(store, table, column, damage, value):
     with closing(sqlite3.connect(store)) as db:
+        if damage == 'sql':
+            db.execute('PRAGMA ignore_check_constraints = ON')
+            db.executescript(value)
+            return
         # A readable SQLite file need not have the original NOT NULL/CHECK constraints.
         db.execute(f'CREATE TABLE damaged AS SELECT * FROM {table}')
         db.execute(f'DROP TABLE {table}')
@@ -676,12 +695,15 @@ def test_malformed_stored_values_refuse_every_command(tmp_path, clock, capsys, m
     damage_column(store, table, column, damage, value)
     before = store.read_bytes()
     # Store refusal is independent of scanning; other tests use the real local scanner.
-    monkeypatch.setattr(scan_repo, 'scanned', lambda args: {'findings': [], 'left_out': []})
-    assert main(root, store, *action) == 2
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *args, **kwargs: [])
+    summary, sarif = tmp_path / 'summary.md', tmp_path / 'out.sarif'
+    arguments = action or ['--markdown', str(summary), '--sarif', str(sarif)]
+    assert main(root, store, *arguments) == 2
     output = capsys.readouterr()
     assert output.out == '' and 'Traceback' not in output.err
     assert len(output.err.splitlines()) == 1 and 'cannot use this store' in output.err
     assert store.read_bytes() == before
+    assert not summary.exists() and not sarif.exists()
 
 
 @pytest.mark.parametrize('action', STORE_ACTIONS, ids=lambda action: ' '.join(action[:2]))
@@ -882,4 +904,66 @@ def test_old_runs_cannot_be_baselines_even_when_empty(tmp_path, clock, capsys, c
     output = capsys.readouterr()
     assert output.out == '' and len(output.err.splitlines()) == 1
     assert "recorded before the store kept each run's findings; record a new full scan and adopt it" in output.err
+    assert store.read_bytes() == before
+
+
+@pytest.mark.parametrize('count', [0, 1])
+@pytest.mark.parametrize('when', [DAY[0] - timedelta(seconds=1), DAY[0], DAY[2]])
+def test_version_2_provenance_and_new_empty_baselines(tmp_path, count, when):
+    store = str(tmp_path / 'findings.db')
+    # A store made by the original schema-2 code, without the later provenance column.
+    with closing(sqlite3.connect(store)) as db:
+        for version in (1, 2):
+            for statement in finding_store.MIGRATIONS[version]:
+                db.execute(statement)
+            db.execute('INSERT INTO schema_migrations VALUES (?, ?)', (version, stamp(DAY[0])))
+        db.execute('PRAGMA user_version = 2')
+        db.commit()
+    record_run(store, 'acme/web', SCOPE, True, [finding()] if count else [], now=DAY[0])
+    with closing(sqlite3.connect(store)) as db:
+        db.execute('ALTER TABLE runs DROP COLUMN recorded_schema')
+        db.execute('DELETE FROM schema_migrations WHERE version = 3')
+        db.execute('PRAGMA user_version = 2')
+        db.commit()
+    before = Path(store).read_bytes()
+    if count:
+        assert adopt_baseline(store, 'acme/web', 1, SCOPE, 'bob', now=when)['run'] == 1
+    else:
+        with pytest.raises(StoreError, match='recorded before the store kept'):
+            adopt_baseline(store, 'acme/web', 1, SCOPE, 'bob', now=when)
+        assert Path(store).read_bytes() == before
+        # A fresh scan of the same empty tree must make an adoptable run, not replay the ambiguous one.
+        assert record_run(store, 'acme/web', SCOPE, True, [], now=when)['run'] == 2
+        assert adopt_baseline(store, 'acme/web', 2, SCOPE, 'bob', now=when)['findings'] == 0
+        assert record_run(store, 'acme/web', SCOPE, True, [], now=when)['run'] is None
+
+
+@pytest.mark.parametrize('values', [
+    {'priority': None, 'severity': None, 'cwe': None, 'start_line': None, 'end_line': None},
+    {'priority': 'P3', 'severity': 'LOW', 'cwe': 'CWE-1', 'start_line': 1, 'end_line': 1},
+])
+def test_optional_stored_metadata_remains_supported(tmp_path, values):
+    store = str(tmp_path / 'findings.db')
+    record_run(store, 'acme/web', SCOPE, True, [finding()], now=DAY[0])
+    with closing(sqlite3.connect(store)) as db:
+        db.execute('UPDATE findings SET ' + ', '.join(f'{key} = ?' for key in values), tuple(values.values()))
+        db.commit()
+    assert open_findings(store, 'acme/web', now=DAY[1])[0]['priority'] == values['priority']
+
+
+@pytest.mark.parametrize('failure', ['scan', 'record'])
+def test_programming_errors_are_not_disguised_as_store_errors(tmp_path, monkeypatch, failure):
+    root = work_tree(tmp_path / 'repo', {'app.py': 'x = 1'})
+    store = tmp_path / 'findings.db'
+    record_run(str(store), 'acme/web', SCOPE, True, [], now=DAY[0])
+    before = store.read_bytes()
+    monkeypatch.setattr(scan_repo, 'scanned', lambda args: {'findings': [], 'left_out': []})
+
+    def broken(*args):
+        raise ValueError('programming error')
+
+    monkeypatch.setattr(scan_repo if failure == 'scan' else finding_store,
+                        'scanned' if failure == 'scan' else '_record', broken)
+    with pytest.raises(ValueError, match='programming error'):
+        main(root, store)
     assert store.read_bytes() == before
