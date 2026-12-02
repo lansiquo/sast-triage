@@ -163,7 +163,8 @@ def _deliver_rerequest(event, payload, delivery='rerun-1', signature='valid'):
 @pytest.mark.integration
 @pytest.mark.parametrize('mode', ['local', 'durable'])
 @pytest.mark.parametrize('event', ['check_run', 'check_suite'])
-def test_rerequest_scans_same_head_and_completes_new_check(monkeypatch, tmp_path, mode, event):
+@pytest.mark.parametrize('limited', [False, True])
+def test_rerequest_scans_same_head_and_completes_new_check(monkeypatch, tmp_path, mode, event, limited):
     import app
     import worker
     from job_store import JobStore
@@ -203,22 +204,50 @@ def test_rerequest_scans_same_head_and_completes_new_check(monkeypatch, tmp_path
     monkeypatch.setattr(worker, 'find_existing_check', lambda *a: None)
     monkeypatch.setattr(app, 'list_changed_files', lambda *a: {'bad.py': '@@ -0,0 +1 @@\n+print(1)'})
     monkeypatch.setattr(app, 'fetch_files', fetch)
-    monkeypatch.setattr(app, 'run_semgrep', lambda *a, **k: scans.append(a) or [])
+    def scan(*args, **kwargs):
+        scans.append(args)
+        if limited:
+            response = requests.Response()
+            response.status_code = 429
+            raise app.GitHubRateLimitError(response, 900)
+        return []
+
+    monkeypatch.setattr(app, 'run_semgrep', scan)
     monkeypatch.setattr(app, 'complete_check_run', lambda *a: completed.append(a))
     response = _deliver_rerequest(event, _rerequest(event))
     assert response.status_code == 200, response.text
     if mode == 'durable':
         assert reads == [], 'The durable listener must not call GitHub'
         store = JobStore(app.JOB_DB)
+        from queue_maintenance import inspect_queue
+        assert inspect_queue(app.JOB_DB)['legacy_active'] == 0
         assert response.json().get('queued') is True, response.json()
         assert not _deliver_rerequest(event, _rerequest(event)).json()['queued']
         store.recover()
         worker.process_job(store, store.claim())
-        worker.process_job(store, store.claim())
+        scan_job = store.claim()
+        if limited:
+            with pytest.raises(app.GitHubRateLimitError) as error:
+                worker.process_job(store, scan_job)
+            assert store.retry(scan_job['id'], 'GitHubRateLimitError', retry_after=error.value.retry_after)
+            assert store.status()['cooldown_until'] is not None
+            assert store.claim() is None
+            assert len(scans) == len(created) == 1 and completed == []
+            return
+        worker.process_job(store, scan_job)
         assert store.claim() is None
     assert len(scans) == 1, response.json()
     assert len(created) == 1
-    assert len(completed) == 1 and completed[0][2:4] == (988, 'success')
+    assert len(completed) == 1 and completed[0][2:4] == (988, 'failure' if limited else 'success')
+    if limited:
+        assert 're-run the check later' in completed[0][5]
+    if mode == 'durable':
+        again = _deliver_rerequest(event, _rerequest(event), delivery='rerun-2')
+        assert again.json()['queued']
+        assert again.json()['job_id'] != response.json()['job_id']
+        worker.process_job(store, store.claim())
+        worker.process_job(store, store.claim())
+        assert len(scans) == 2 and len(completed) == 2
 
 
 @pytest.mark.parametrize('event', ['check_run', 'check_suite'])
@@ -230,4 +259,74 @@ def test_rerequest_ignores_other_apps_and_requires_signature(monkeypatch, event,
     response = _deliver_rerequest(event, _rerequest(event, app_id), signature=signature)
     assert response.status_code == status
     if status == 200:
-        assert 'ignored' in response.json()
+        assert 'ignored' in response.json() or 'ignored_event' in response.json()
+
+
+@pytest.mark.parametrize('mode', ['local', 'durable'])
+@pytest.mark.parametrize('event', ['check_run', 'check_suite'])
+def test_rerequest_scope_shape_and_ignored_actions(monkeypatch, tmp_path, mode, event):
+    import copy
+    import app
+    from job_store import JobStore
+    monkeypatch.setattr(app, 'MODE', mode)
+    monkeypatch.setattr(app, 'APP_ID', '123')
+    monkeypatch.setattr(app, 'ALLOWED_REPOSITORY', 'owner/repo')
+    monkeypatch.setattr(app, 'ALLOWED_INSTALLATION_ID', 999)
+    monkeypatch.setattr(app, 'JOB_DB', str(tmp_path / 'jobs.db'))
+    monkeypatch.setattr(app, '_get_installation_token', lambda *a: pytest.fail('Must not start work'))
+    cases = [({'action': 'completed'}, 200), ({event: None}, 400),
+             ({'installation': {'id': 1000}}, 403), ({'installation': {'id': True}}, 400),
+             ({'repository': {'name': 'other', 'owner': {'login': 'owner'}}}, 403)]
+    for field in ('head_sha', 'app'):
+        for value in (None, '', ' ', [], {}, 0):
+            check = _rerequest(event)[event] | {field: value}
+            cases.append(({event: check}, 400))
+    for changes, status in cases:
+        body = copy.deepcopy(_rerequest(event)) | changes
+        response = _deliver_rerequest(event, body)
+        assert response.status_code == status, (changes, response.text)
+    if event == 'check_run':
+        body = _rerequest(event)
+        body[event]['name'] = 'another-check'
+        assert 'ignored' in _deliver_rerequest(event, body).json()
+    assert JobStore(app.JOB_DB).claim() is None
+
+
+def test_rerequest_lookup_failure_releases_local_slot(monkeypatch):
+    import app
+    import threading
+    monkeypatch.setattr(app, 'MODE', 'local')
+    monkeypatch.setattr(app, 'APP_ID', '123')
+    monkeypatch.setattr(app, 'SCAN_SLOTS', threading.BoundedSemaphore(1))
+    monkeypatch.setattr(app, '_get_installation_token', lambda *a: 'fake')
+    monkeypatch.setattr(app, '_get_json', lambda *a, **k: [])
+    for _ in range(2):
+        assert _deliver_rerequest('check_run', _rerequest('check_run')).status_code == 502
+    assert app.SCAN_SLOTS.acquire(blocking=False)
+    assert _deliver_rerequest('check_run', _rerequest('check_run')).status_code == 503
+    app.SCAN_SLOTS.release()
+
+
+def test_rerequest_resolution_refuses_incomplete_context(monkeypatch):
+    import app
+    event = {'base_owner': 'owner', 'base_repo': 'repo', 'head_sha': 'a' * 40,
+             'installation_id': 999, 'rerequest_event': 'event'}
+    for rows in (None, {}, '', [], [None], [{}]):
+        monkeypatch.setattr(app, '_get_json', lambda *a, **k: rows)
+        with pytest.raises((ValueError, KeyError, TypeError)):
+            app.rerequest_scan_jobs(event, 'fake')
+
+
+def test_rerequest_queue_capacity_is_unchanged(monkeypatch, tmp_path):
+    import app
+    from job_store import JobStore
+    monkeypatch.setattr(app, 'MODE', 'durable')
+    monkeypatch.setattr(app, 'APP_ID', '123')
+    monkeypatch.setattr(app, 'ALLOWED_REPOSITORY', 'owner/repo')
+    monkeypatch.setattr(app, 'ALLOWED_INSTALLATION_ID', 999)
+    monkeypatch.setattr(app, 'JOB_DB', str(tmp_path / 'jobs.db'))
+    store = JobStore(app.JOB_DB)
+    for index in range(100):
+        store.enqueue({'test': index})
+    assert _deliver_rerequest('check_run', _rerequest('check_run')).status_code == 503
+    assert store.status()['counts']['queued'] == 100

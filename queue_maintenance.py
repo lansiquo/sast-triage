@@ -32,7 +32,7 @@ def inspect_connection(db):
         try:
             p=json.loads(encoded)
             if not isinstance(p,dict):raise ValueError()
-            if p.get('kind')!='base_push' and not re.fullmatch('[0-9a-f]{40}',p.get('base_sha','')):legacy+=1
+            if p.get('kind') not in {'base_push','check_rerequest'} and not re.fullmatch('[0-9a-f]{40}',p.get('base_sha','')):legacy+=1
         except (ValueError,TypeError):invalid+=1
     return {'schema_version':version,'integrity':'ok','counts':counts,'legacy_active':legacy,'invalid_active':invalid}
 

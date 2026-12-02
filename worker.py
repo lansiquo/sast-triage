@@ -55,11 +55,14 @@ def process_job(store, job):
     p = job['payload']
     if f"{p['base_owner']}/{p['base_repo']}" != app.ALLOWED_REPOSITORY or p['installation_id'] != app.ALLOWED_INSTALLATION_ID:
         raise RuntimeError('Stored job does not match configured repository')
-    if p.get('kind') != 'base_push' and not re.fullmatch(r'[0-9a-f]{40}', p.get('base_sha', '')):
+    if p.get('kind') not in {'base_push', 'check_rerequest'} and not re.fullmatch(r'[0-9a-f]{40}', p.get('base_sha', '')):
         store.fail(job['id'], 'legacy_base_context_missing')
         log.error('job_terminal_failure job=%s reason=legacy_base_context_missing', job['id'])
         return
     token = app._get_installation_token(p['installation_id'])
+    if p.get('kind') == 'check_rerequest':
+        store.expand(job['id'], app.rerequest_scan_jobs(p, token))
+        return
     if p.get('kind') == 'base_push':
         expand_base_push(store, job, token)
         return
