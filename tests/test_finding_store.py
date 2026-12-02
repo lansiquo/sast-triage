@@ -605,6 +605,79 @@ def test_a_reason_and_actor_at_their_limits_are_kept_in_full(tmp_path, clock, ca
 STORE_ACTIONS = [accepting()[4:], ['--adopt-baseline', '1', '--actor', 'bob'], ['--list-findings'],
                  ['--list-findings', '--json']]
 
+# The persisted input contract, independent of SQLite's affinity and optional constraints.
+STORED_COLUMNS = {
+    'schema_migrations': {'version': 'positive', 'applied_at': 'time'},
+    'runs': dict(id='positive', repository='text', scope='text', complete='boolean', run_key='digest',
+                 recorded_at='time', findings='count', unidentified='count'),
+    'findings': dict(id='positive', repository='text', path='text', tool='empty-text', rule_id='text',
+                     fingerprint='text', occurrence='positive', status='status', scope='text',
+                     first_seen_run='positive', last_seen_run='positive', severity='severity?', priority='priority?',
+                     cwe='text?', start_line='positive?', end_line='positive?'),
+    'finding_events': dict(finding_id='positive', run_id='positive', event='event'),
+    'run_findings': dict(run_id='positive', finding_id='positive'),
+    'accepted_risks': dict(id='positive', finding_id='positive', scope='text', actor='text', reason='text',
+                           accepted_at='time', expires_at='time'),
+    'baselines': dict(id='positive', repository='text', scope='text', run_id='positive', actor='text', adopted_at='time'),
+}
+
+
+def stored_corruptions():
+    for table, columns in STORED_COLUMNS.items():
+        for column, kind in columns.items():
+            cases = [('missing', None), ('blob', b'bad')]
+            if not kind.endswith('?'):
+                cases.append(('null', None))
+            if kind != 'empty-text':
+                cases += [('empty', ''), ('blank', ' ')]
+            if kind.rstrip('?') in ('positive', 'count', 'boolean'):
+                cases += [('negative', -1), ('fraction', 1.5), ('overflow', 1e100), ('unknown', 'unknown')]
+            if kind.startswith('positive'):
+                cases.append(('zero', 0))
+            if kind in ('status', 'event', 'severity?', 'priority?', 'digest', 'time'):
+                cases.append(('unknown', 'unknown'))
+            if kind == 'boolean':
+                cases.append(('two', 2))
+            if kind == 'time':
+                cases += [('not-padded', '2026-1-1T00:00:00Z'), ('not-a-date', '2026-02-30T00:00:00Z'),
+                          ('overflow-date', '9999-12-31T23:59:59Z')]
+            for name, value in cases:
+                yield pytest.param(table, column, name, value, id=f'{table}.{column}-{name}')
+
+
+def damage_column(store, table, column, damage, value):
+    with closing(sqlite3.connect(store)) as db:
+        # A readable SQLite file need not have the original NOT NULL/CHECK constraints.
+        db.execute(f'CREATE TABLE damaged AS SELECT * FROM {table}')
+        db.execute(f'DROP TABLE {table}')
+        db.execute(f'ALTER TABLE damaged RENAME TO {table}')
+        if damage == 'missing':
+            db.execute(f'ALTER TABLE {table} DROP COLUMN {column}')
+        else:
+            db.execute(f'UPDATE {table} SET {column} = ?', (value,))
+        db.commit()
+
+
+@pytest.mark.parametrize('action', STORE_ACTIONS + [[]], ids=lambda action: ' '.join(action[:2]) or 'scan')
+@pytest.mark.parametrize('table,column,damage,value', list(stored_corruptions()))
+def test_malformed_stored_values_refuse_every_command(tmp_path, clock, capsys, monkeypatch,
+                                                      action, table, column, damage, value):
+    root = work_tree(tmp_path / 'repo', {})
+    store = tmp_path / 'findings.db'
+    scope = f'{scan_repo.SCAN_SCOPE}, severity floor none'
+    record_run(str(store), 'acme/web', scope, True, [finding()], now=DAY[0])
+    accept_risk(str(store), 'acme/web', 1, 'alice', 'reason', DAY[8], now=DAY[1])
+    adopt_baseline(str(store), 'acme/web', 1, scope, 'bob', now=DAY[1])
+    damage_column(store, table, column, damage, value)
+    before = store.read_bytes()
+    # Store refusal is independent of scanning; other tests use the real local scanner.
+    monkeypatch.setattr(scan_repo, 'scanned', lambda args: {'findings': [], 'left_out': []})
+    assert main(root, store, *action) == 2
+    output = capsys.readouterr()
+    assert output.out == '' and 'Traceback' not in output.err
+    assert len(output.err.splitlines()) == 1 and 'cannot use this store' in output.err
+    assert store.read_bytes() == before
+
 
 @pytest.mark.parametrize('action', STORE_ACTIONS, ids=lambda action: ' '.join(action[:2]))
 @pytest.mark.parametrize('make, reason', INVALID_STORES + [
@@ -777,3 +850,30 @@ def test_a_store_written_by_schema_version_1_code_migrates_forward(tmp_path):
                            'expires_at': '2026-12-09T00:00:00Z'}, 'baseline_run': 3}]
     # An incomplete run (a --base scan or an imported report) gets no baseline.
     assert decisions(str(store), 'acme/web', SCOPE, False, [lib], now=DAY[4])[0] is None
+
+
+@pytest.mark.parametrize('count', [0, 1])
+@pytest.mark.parametrize('migrated', [False, True])
+@pytest.mark.parametrize('when', [DAY[0], DAY[2]])
+def test_old_runs_cannot_be_baselines_even_when_empty(tmp_path, clock, capsys, count, migrated, when):
+    root = work_tree(tmp_path / 'repo', {})
+    store = tmp_path / 'findings.db'
+    scope = f'{scan_repo.SCAN_SCOPE}, severity floor none'
+    with closing(sqlite3.connect(store)) as db:
+        for statement in finding_store.MIGRATIONS[1]:
+            db.execute(statement)
+        db.execute('INSERT INTO schema_migrations VALUES (1, ?)', (stamp(DAY[0]),))
+        db.execute('INSERT INTO runs VALUES (1, ?, ?, 1, ?, ?, ?, 0)',
+                   ('acme/web', scope, 'a' * 64, stamp(DAY[0]), count))
+        db.execute('PRAGMA user_version = 1')
+        db.commit()
+    clock.now = when
+    if migrated:
+        assert main(root, store, '--list-findings') == 0
+        capsys.readouterr()
+    before = store.read_bytes()
+    assert main(root, store, '--adopt-baseline', '1', '--actor', 'bob') == 2
+    output = capsys.readouterr()
+    assert output.out == '' and len(output.err.splitlines()) == 1
+    assert "recorded before the store kept each run's findings; record a new full scan and adopt it" in output.err
+    assert store.read_bytes() == before
