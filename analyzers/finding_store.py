@@ -277,7 +277,7 @@ def _stored_value(value, kind) -> bool:
         return stamp(moment) == value
     if kind == 'digest':
         return len(value) == 64 and all(c in '0123456789abcdef' for c in value)
-    return (kind == 'empty-text' and value == '') or bool(value.strip())
+    return kind in ('text', 'empty-text') and ((kind == 'empty-text' and value == '') or bool(value.strip()))
 
 
 def _read_store(db: sqlite3.Connection) -> None:
