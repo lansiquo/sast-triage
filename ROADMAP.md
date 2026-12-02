@@ -213,11 +213,11 @@ Done when: the service emits metrics and alerts, every release ships signed with
 
 ## Step 9: Findings a developer can act on
 
-Goal: Show why each finding is reported and ranked, what to do about it and what the scan covered, on the command line and in existing reports.
+Goal: Show why each finding is reported and ranked, what to do about it and what the scan covered.
 
 Built after Step 4 and before Step 5 (see "Where to start").
 
-Done when: a developer can read, from a scan's existing outputs, each finding's guidance, supplied evidence and priority reason, and what the run covered and how long it took.
+Done when: a developer can read, from a scan's outputs, each finding's guidance, supplied evidence and priority reason, and what the run covered and how long it took.
 
 | ID | Item | Size | Status | Owner | Acceptance |
 |---|---|---|---|---|---|
@@ -230,10 +230,10 @@ Done when: a developer can read, from a scan's existing outputs, each finding's 
 Why, one sentence per item:
 
 - F-9.1: A finding prints a "Suggested fix" line only when its rule supplies one (`analyzers/semgrep_runner.py`), so most findings say what is wrong but not what to do.
-- F-9.2: No rule file under `rules/` defines a `fix:` and imported findings carry none (`"fix": None` in `analyzers/sarif_import.py`), so suggestions start with selected rules, not every rule.
+- F-9.2: No rule file under `rules/` defines a `fix:` and imported findings carry none (`"fix": None` in `analyzers/sarif_import.py`).
 - F-9.3: The SARIF import keeps the reporting tool's name but reads no trace context from a report (`analyzers/sarif_import.py`), so evidence a scanner supplied is lost before a developer sees it.
 - F-9.4: Triage records why a finding is new (`new_because` in `analyzers/triage.py`) but no reason for its P1–P3 rank.
-- F-9.5: A scan lists skipped paths (`skipped_paths()` in `scan_repo.py`) but reports no elapsed time, and the only performance limit today is a timeout; this is the local part of F-7.4.
+- F-9.5: A scan lists skipped paths (`skipped_paths()` in `scan_repo.py`) but reports no elapsed time.
 
 ## Step 10: Later experiments
 
@@ -249,7 +249,7 @@ Done when: each experiment has a written result that says whether to build the f
 Why, one sentence per item:
 
 - F-10.1: Rules match within one file (README.md, "Scope and limits"), so whether a finding can be reached from a route or handler is unknown today.
-- F-10.2: A scan needs no network (README.md, docs/command-line.md), so a model-written explanation is a separate experiment, after the deterministic guidance of F-9.1.
+- F-10.2: A scan needs no network (README.md, docs/command-line.md), so no explanation in its output is model-written today.
 
 ## Cross-cutting tracks
 
@@ -257,7 +257,7 @@ Why, one sentence per item:
 - Testing: fail-closed discipline plus adapter contract, GitHub sandbox, property and load tests behind CI coverage gates.
 - Documentation: docs site, integration guides, operator runbook, API reference.
 - Security of the tool: current threat model; scheduled dependency and scanner-image audits.
-- Performance budgets: end-to-end latency budgets beside the 1 MiB and timeout limits (F-9.5, F-7.4).
+- Performance budgets: end-to-end latency budgets beside these existing limits: 1 MiB per source file (`MAX_FILE_BYTES` in `scan_repo.py`), 8 MiB of retained scanner output (`_bounded_container_run` in `analyzers/semgrep_runner.py`) and the scanner time limit (`--timeout`, default 300 seconds, in `scan_repo.py`) (F-9.5, F-7.4).
 
 ### Native rule coverage
 
