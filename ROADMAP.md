@@ -32,6 +32,8 @@ Merging approves order and acceptance, never a `Needs owner` decision or any dep
 
 First, in weeks, not months: Step 2, the biggest credibility jump; Step 3, the defining architectural move; then Step 4, which every later enterprise feature needs. Steps 2–4 stand on their own; Steps 5–8 are a multi-quarter build.
 
+F-4.6 comes next: it must merge before any release that includes Step 4's accepted risks (F-4.3).
+
 Step 9 is the one exception to step-number order: it is built after Step 4 and before Step 5, because clearer findings, preserved evidence and readable scan completion help a developer on one repository without a hosted service. Its number is higher only because item IDs are never renumbered. Steps 5–8 follow Step 9. Step 10 is last: two separate experiments, each started only after Step 8.
 
 ## Step 1: Quick wins (no owner decisions)
@@ -154,6 +156,23 @@ Done when: a finding's lifecycle (first-seen, fixed, reintroduced) persists acro
 | F-4.3 | Record expiring accepted-risk decisions | M | done | Needs owner (decided) | A fake clock shows expiry restores unsuppressed behavior; `nosemgrep` creates no record. |
 | F-4.4 | Adopt an explicit branch baseline | M | done | Needs owner (decided) | After adopting a complete run, only an additional finding is new. |
 | F-4.5 | Compute finding age and overdue status | S | done | Needs owner (decided) | Fake-clock tests cover just before, at and after each deadline. |
+
+### F-4.6 Limit and revoke accepted-risk decisions
+
+- Status: planned
+- Owner: Needs owner (decided)
+- Why: `accept_risk` in `analyzers/finding_store.py` (line 393) refuses only an expiry that is not after now, so `--until` has no upper limit, and the store actions in `scan_repo.py` (`store_action_options`, line 720) have no way to end an accepted risk before its expiry.
+- Acceptance:
+  - `scan_repo.py DIR --store FILE --repository NAME --accept-risk FINDING --until DATE --reason TEXT --actor NAME` exits 2 with a one-line error and leaves the store unchanged when the expiry is more than 365 days after the accept time; an expiry exactly 365 days after it is recorded. Fake-clock tests cover just under, at and just over the limit.
+  - A new store action, `--revoke-risk FINDING --reason TEXT --actor NAME` with `--store` and `--repository`, ends every active accepted risk of that stored finding without scanning and exits 0. It follows the `--actor` and `--reason` rules of `--accept-risk`, and is mutually exclusive with the other store actions.
+  - Each revoked record is kept for audit, unchanged except that it also records who revoked it, when (from the store's one clock) and why.
+  - The next run of the same scope after a revocation has the output and exit status it has with no accepted risk: the finding is no longer counted as pre-existing, carries no `accepted_risk`, and a new P1 fails the gate again. `--list-findings` shows no accepted-risk date for it.
+  - `--revoke-risk` exits 2 and leaves the store unchanged when the finding is unknown, belongs to another repository, or has no active accepted risk (never accepted, already expired or already revoked).
+  - A store written before this item is still read, and a malformed stored revocation value is refused with exit 2 like other malformed stored data.
+  - `docs/store.md` and `docs/command-line.md` state the 365-day limit and the revoke action; CHANGELOG.md lists both under "Unreleased".
+- Out of scope: changing accepted-risk records already in a store; a configurable limit; extending or editing a record; revoking a baseline adoption; any change to exit codes, gate meaning or dependencies.
+- Touches: analyzers/finding_store.py, scan_repo.py, tests/test_finding_store.py, tests/test_scan_repo.py, docs/store.md, docs/command-line.md, CHANGELOG.md
+- Size: S
 
 ## Step 5: Multi-tenancy, policy-as-code and access control
 
