@@ -87,11 +87,14 @@ sast-venv/bin/python sast-triage/scan_repo.py /path/to/project --base origin/mai
 
 ```text
 scan_repo.py DIRECTORY [--base REF] [--json] [--markdown FILE] [--sarif FILE] [--timeout SECONDS] [--github-annotations]
+scan_repo.py DIRECTORY --import-sarif FILE [--base REF --base-sarif FILE] [--json] [--markdown FILE] [--sarif FILE] [--github-annotations]
 ```
 
 A whole-project scan skips virtual environments (folders with a `pyvenv.cfg`) and `site-packages` or
 `dist-packages` folders, even the one scanned, and what git ignores; neither rule skips a tracked file.
 It lists what it skipped ([skipped files](docs/command-line.md#skipped-files)).
+`--import-sarif` triages a Semgrep or CodeQL SARIF report instead of scanning
+([imported reports](docs/command-line.md#imported-reports)).
 [docs/command-line.md](docs/command-line.md) explains every option.
 
 ## Install as a package (local build)
@@ -132,7 +135,7 @@ lists them all.
 
 - `0`: the gate passes (no new P1 finding, or nothing to scan).
 - `1`: the gate fails (at least one new P1 finding).
-- `2`: a usage, git or scanner error, with no result.
+- `2`: a usage, git, scanner or report error, with no result.
 
 [docs/command-line.md](docs/command-line.md#exit-codes) lists the errors.
 

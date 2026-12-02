@@ -70,8 +70,10 @@ within one file, new is judged file by file, and size limits fail closed.
 
 `analyzers/sarif_import.py` reads a SARIF 2.1.0 report from another scanner, such as Semgrep
 (`semgrep --sarif`) or CodeQL, into the same findings the Semgrep scan produces, so they can be labelled,
-ranked and gated the same way. Nothing uses it yet: the command line, the GitHub Action and the GitHub App
-read no report until roadmap item F-3.4.
+ranked and gated the same way. Only the command line reads reports (`--import-sarif`, see
+[Imported reports](command-line.md#imported-reports)); the GitHub Action and the GitHub App read none.
+The command line, the GitHub App and imported reports all label findings through one function,
+`analyzers/triage.py`'s `label()`.
 
 A report is read whole or refused. Breaking any rule below makes it malformed, and a malformed report
 yields no findings, never part of a list.
@@ -91,6 +93,12 @@ yields no findings, never part of a list.
   `CWE-79`; several are joined as `CWE-79, CWE-116`. OWASP from Semgrep's `OWASP-A03:2021 - ...` tags.
 - `tool` is the run's `tool.driver.name`, and `fingerprint` is the result's `partialFingerprints` value
   (with several, the one under the first key in sorted order), or none.
+- `fingerprint` never decides a label: the command line replaces it with sast-triage's own fingerprint
+  of the lines the finding covers, so a base finding with the same `partialFingerprints` value on other
+  lines does not make a new finding pre-existing.
+- The repository is the runs' `versionControlProvenance` `repositoryUri`, compared without case, a
+  trailing `/` or `.git`. Runs that name different repositories are malformed.
+- A string holding an unpaired surrogate escape such as `\ud800` is malformed.
 - Fixes, confidence and likelihood are not imported, so a rule's precision never lowers a priority.
 - A run must have a `results` list; a missing one means the tool did not finish. A run whose `invocations`
   report `executionSuccessful` other than `true`, or a `toolExecutionNotifications` entry with level

@@ -31,7 +31,8 @@ def add_fingerprints(findings: List[Dict[str, Any]], repo_root: str) -> List[Dic
 
     The fingerprint ignores line numbers and whitespace, so the same finding is
     recognised in another version of the file even after it has moved. A file
-    that cannot be read leaves the fingerprint as None, which never matches.
+    that cannot be read, or that ends before the finding's last line (an imported
+    report made from another version), leaves the fingerprint as None, which never matches.
     """
     cache: Dict[str, Optional[List[str]]] = {}
     out = []
@@ -45,7 +46,7 @@ def add_fingerprints(findings: List[Dict[str, Any]], repo_root: str) -> List[Dic
                 cache[path] = None
         rows = cache[path]
         fingerprint = None
-        if rows is not None:
+        if rows is not None and f["end_line"] <= len(rows):
             covered = " ".join(" ".join(rows[f["start_line"] - 1:f["end_line"]]).split())
             fingerprint = hashlib.sha256(covered.encode("utf-8")).hexdigest()[:16]
         out.append(dict(f, fingerprint=fingerprint))

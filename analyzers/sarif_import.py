@@ -43,6 +43,7 @@ UNSAFE_NAME = re.compile(f"[\x00-\x1f{_FORMATTING}]")
 # backslash (a Windows separator, so UNC and rooted paths), `?` or `#` (a query or fragment), or a `%`
 # escape that would decode again.
 UNSAFE_PATH = re.compile(f"[\x00-\x1f{_FORMATTING}:\\\\?#]|%[0-9A-Fa-f]{{2}}")
+SURROGATE = re.compile("[\ud800-\udfff]")
 SECURITY_SEVERITY_TEXT = re.compile(r"^[0-9]{1,2}(?:\.[0-9]{1,3})?$")
 CODEQL_CWE = re.compile(r"^external/cwe/cwe-([0-9]{1,5})$", re.IGNORECASE)
 SEMGREP_CWE = re.compile(r"^CWE-([0-9]{1,5})(?::|$)", re.IGNORECASE)
@@ -65,6 +66,15 @@ def load_sarif(data: bytes) -> List[Dict[str, Any]]:
     run's tool.driver.name, and `fingerprint`, its partialFingerprints value or None.
     Only results whose kind is `fail` (the default) are findings.
     """
+    return load_report(data)[0]
+
+
+def load_report(data: bytes) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """load_sarif()'s findings, and the repository the report says it scanned, or None.
+
+    The repository is the repositoryUri of the runs' versionControlProvenance, compared without
+    case, a trailing "/" or ".git" (same_repository()). Runs that name different ones are refused.
+    """
     document = _parse(data)
     if not isinstance(document, dict) or document.get("version") != "2.1.0":
         raise SarifImportError("not a SARIF 2.1.0 document")
@@ -73,9 +83,19 @@ def load_sarif(data: bytes) -> List[Dict[str, Any]]:
         raise SarifImportError(f"runs must be a list of 1 to {MAX_RUNS} runs")
     findings: List[Dict[str, Any]] = []
     budget = {"results": MAX_RESULTS, "rules": MAX_RULES}
+    repositories = set()
     for number, run in enumerate(runs, 1):
         findings.extend(_read_run(run, f"run {number}", budget))
-    return findings
+        repositories.update(_repositories(run, f"run {number}"))
+    if len(repositories) > 1:
+        raise SarifImportError("the runs name different repositories")
+    return findings, next(iter(repositories), None)
+
+
+def same_repository(uri: str) -> str:
+    """A repositoryUri as compared: without case, surrounding space, a trailing "/" or ".git"."""
+    uri = uri.strip().lower().rstrip("/")
+    return uri[:-len(".git")] if uri.endswith(".git") else uri
 
 
 # ---------------------------------- JSON layer ----------------------------------
@@ -132,6 +152,8 @@ def _check_depth_and_strings(document: Any) -> None:
         if isinstance(value, str):
             if len(value) > MAX_STRING:
                 raise SarifImportError(f"a string is over {MAX_STRING} characters")
+            if SURROGATE.search(value):   # a \ud800 escape: text no UTF-8 output can hold
+                raise SarifImportError("a string holds an unpaired surrogate escape")
         elif isinstance(value, (dict, list)):
             if depth > MAX_DEPTH:
                 raise SarifImportError(f"the report is nested over {MAX_DEPTH} levels")
@@ -164,6 +186,20 @@ def _read_run(run: Any, where: str, budget: Dict[str, int]) -> List[Dict[str, An
         if finding is not None:
             findings.append(dict(finding, tool=tool_name))
     return findings
+
+
+def _repositories(run: Dict[str, Any], where: str) -> List[str]:
+    """The repositories a run's versionControlProvenance names (SARIF 2.1.0, 3.14.21)."""
+    provenance = run.get("versionControlProvenance", [])
+    if not isinstance(provenance, list):
+        raise SarifImportError(f"{where}: versionControlProvenance must be a list")
+    names = []
+    for item in provenance:
+        uri = _text(item.get("repositoryUri") if isinstance(item, dict) else None, f"{where}: repositoryUri")
+        names.append(same_repository(uri))
+        if not names[-1]:
+            raise SarifImportError(f"{where}: repositoryUri names no repository")
+    return names
 
 
 def _check_invocations(invocations: Any, where: str) -> None:

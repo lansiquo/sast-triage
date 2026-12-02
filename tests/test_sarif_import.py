@@ -544,8 +544,32 @@ def test_cwe_comes_from_rule_tags(tags, cwe):
 
 # ------------------------------------ S7 ------------------------------------
 
-def test_nothing_else_uses_the_importer_yet():
-    # F-3.4 wires it to the command line; until then no surface reads a SARIF report.
+def test_only_the_command_line_uses_the_importer():
+    # F-3.4 wires it to scan_repo.py; the GitHub App, the worker and the Action never read a SARIF report.
     for path in [*ROOT.glob("*.py"), ROOT / "action.yml", *ROOT.glob("analyzers/*.py")]:
-        if path.name != "sarif_import.py":
+        if path.name not in {"sarif_import.py", "scan_repo.py"}:
             assert not re.search(r"sarif_import", path.read_text()), path
+
+
+def test_the_report_names_its_repository_once_or_not_at_all():
+    from analyzers.sarif_import import load_report
+
+    def provenance(*uris):
+        document = copy.deepcopy(SEMGREP)
+        for uri in uris:
+            run = copy.deepcopy(document["runs"][0])
+            run["versionControlProvenance"] = [{"repositoryUri": uri, "revisionId": "a" * 40}]
+            document["runs"].append(run)
+        del document["runs"][0]
+        return json.dumps(document).encode()
+
+    assert load_report(json.dumps(SEMGREP).encode()) == (load(SEMGREP), None)
+    same = provenance("https://github.com/Example/Project.git", "https://github.com/example/project/")
+    assert load_report(same)[1] == "https://github.com/example/project"
+    for bad in (provenance("https://github.com/example/project", "https://github.com/example/fork"),
+                provenance(""), provenance("/"), provenance("a\x1b[31m")):
+        with pytest.raises(SarifImportError):
+            load_report(bad)
+    unpaired = json.dumps(SEMGREP).replace('"Semgrep OSS"', '"Semgrep \\ud800"').encode()
+    with pytest.raises(SarifImportError, match="unpaired surrogate"):
+        load_sarif(unpaired)

@@ -15,7 +15,6 @@ import time
 import hmac
 import hashlib
 import tempfile
-from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
@@ -37,7 +36,7 @@ os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 # --- analyzers (our runner) ---
 from analyzers.semgrep_runner import (SemgrepInvocationError, add_fingerprints, run_semgrep, to_github_annotations,
                                       summarize_findings)
-from analyzers.triage import baseline_counts, changed_lines, gate, is_source_path, needs_base, triage
+from analyzers.triage import changed_lines, gate, is_source_path, label
 
 # PyJWT optional
 try:
@@ -353,42 +352,29 @@ def merge_base_sha(owner: str, repo: str, base_sha: str, head_sha: str, token: s
     return sha
 
 
-def base_version_findings(owner: str, repo: str, base_sha: str, head_sha: str, changed: Dict[str, Optional[Set[int]]],
-                          sources: List[str], token: str, install_id: Optional[int], workdir: Path,
-                          config: str, exclude: List[str]) -> Optional[Dict[str, Counter]]:
-    """Scan the base version of each changed source file and count its findings, keyed by the head path.
+def base_version_findings(owner: str, repo: str, base_sha: str, head_sha: str, paths: List[str], token: str,
+                          install_id: Optional[int], workdir: Path, config: str,
+                          exclude: List[str]) -> Optional[List[Dict[str, Any]]]:
+    """Scan the base version of each of `paths` (base paths) and return its findings, with fingerprints.
 
     The base version is the file at the pull request's merge base, fetched like the
     head files. A file that is missing there, larger than 1 MiB or not a regular file
-    is left out, so its findings count as new. A file the pull request added has no
-    base version. Returns None when the scanner cannot scan the base versions; API
-    errors raise.
+    is left out, so its findings count as new. Returns None when the scanner cannot
+    scan the base versions; API errors raise. analyzers.triage.label() calls it.
     """
-    previous = getattr(changed, 'previous', None)
-    if previous is None:
-        previous = {path: path for path in changed}
-    wanted: Dict[str, List[str]] = {}   # base path -> the head paths that came from it
-    for path in sources:
-        old = previous.get(path)
-        if isinstance(old, str) and is_source_path(old):
-            wanted.setdefault(old, []).append(path)
+    wanted = [path for path in paths if is_source_path(path)]
     if not wanted:
-        return {}
+        return []
     base_root = fetch_files(owner, repo, merge_base_sha(owner, repo, base_sha, head_sha, token, install_id),
-                            sorted(wanted), token, install_id, workdir, lenient=True)
-    staged = {old: paths for old, paths in wanted.items() if (base_root / old).is_file()}
-    baseline: Dict[str, Counter] = {}
-    if staged:
-        try:
-            found = add_fingerprints(run_semgrep(paths=sorted(staged), repo_root=str(base_root), config=config,
-                                                 exclude=exclude, timeout_s=SEMGREP_TIMEOUT_S), str(base_root))
-        except SemgrepInvocationError:
-            return None
-        counts = baseline_counts(found)
-        for old, paths in staged.items():
-            for path in paths:
-                baseline[path] = Counter(counts.get(old, Counter()))
-    return baseline
+                            wanted, token, install_id, workdir, lenient=True)
+    staged = [path for path in wanted if (base_root / path).is_file()]
+    if not staged:
+        return []
+    try:
+        return add_fingerprints(run_semgrep(paths=staged, repo_root=str(base_root), config=config,
+                                            exclude=exclude, timeout_s=SEMGREP_TIMEOUT_S), str(base_root))
+    except SemgrepInvocationError:
+        return None
 
 
 # ---------- Scanning pipeline ----------
@@ -496,17 +482,20 @@ def run_semgrep_pipeline(
 
             # 4b) A finding on untouched lines is pre-existing only if the file had it before the
             # pull request, so the base versions of those files (and only those) are scanned too.
-            baseline = None
-            base_note = ""
+            # 5) Triage through the labelling path the command line shares (sorted P1 first, so the
+            # annotation cap never drops a P1 for a P3).
             compare_base = expected_base_sha or base_sha or current_base_sha
-            to_compare = needs_base(findings, changed)
-            if compare_base and to_compare:
-                baseline = base_version_findings(base_owner, base_repo, compare_base, head_sha, changed, to_compare,
-                                                 token, installation_id, tdp, cfg_value, ex)
-                if baseline is None:
-                    baseline = {}
-                    base_note = ("\n\nThe base versions of the changed files could not be scanned, "
-                                 "so every finding counts as new.")
+            previous = getattr(changed, 'previous', None)
+            if previous is None:
+                previous = {path: path for path in changed}
+
+            def scan_base(paths):
+                return base_version_findings(base_owner, base_repo, compare_base, head_sha, paths,
+                                             token, installation_id, tdp, cfg_value, ex)
+
+            findings, base_scanned = label(findings, changed, previous, scan_base if compare_base else None)
+            base_note = "" if base_scanned else ("\n\nThe base versions of the changed files could not be "
+                                                 "scanned, so every finding counts as new.")
 
             # A PR can close or advance while Semgrep is running.
             if MODE == 'durable':
@@ -517,8 +506,7 @@ def run_semgrep_pipeline(
                     summary = 'PR closed or changed during scanning; this result is stale.'
                     return
 
-            # 5) Triage, summarize & annotate (sorted P1 first, so the cap never drops a P1 for a P3)
-            findings = triage(findings, changed, baseline)
+            # 5b) Summarize & annotate
             counts, summary_md = summarize_findings(findings)
             summary_md += base_note
             annotations = to_github_annotations(findings)[:MAX_ANNOTS]
