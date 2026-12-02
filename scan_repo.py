@@ -14,6 +14,7 @@ import os
 os.environ['PRSEC_LOAD_DOTENV'] = '0'
 import argparse
 import errno
+import hashlib
 import json
 import re
 import stat
@@ -22,8 +23,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, add_fingerprints,
-                                      ascii_name, is_utf8_name, run_semgrep, summarize_findings,
+from analyzers.finding_store import StoreError, record_run
+from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, _severity_floor,
+                                      add_fingerprints, ascii_name, is_utf8_name, run_semgrep, summarize_findings,
                                       to_github_annotations)
 from analyzers.sarif_import import MAX_BYTES as SARIF_MAX_BYTES, SarifImportError, load_report
 from analyzers.triage import NOT_IN_BASE, ChangedLines, added_lines, gate, is_source_path, is_test_path, label
@@ -108,6 +110,12 @@ def unreadable_path(root: Path, path: str):
     except Unchecked as error:
         return None if error.missing else error.reason
     return None
+
+
+def is_work_tree_top(folder: Path) -> bool:
+    """A git work tree's top folder, as git finds one: a .git file (a linked work tree or a submodule) or a .git
+    folder with a HEAD. A .git that can't be checked raises Unchecked."""
+    return is_mode(folder / '.git', stat.S_ISREG) or is_mode(folder / '.git' / 'HEAD', stat.S_ISREG)
 
 
 def linked_folder(file: Path):
@@ -361,9 +369,7 @@ def source_files(root: Path):
         raise error   # a folder that can't be listed must not be skipped silently
 
     found, skipped = [], set()
-    # A work tree, as git finds one: a .git file (a linked work tree or a submodule) or a .git folder with a HEAD.
-    if not any(is_mode(folder / '.git', stat.S_ISREG) or is_mode(folder / '.git' / 'HEAD', stat.S_ISREG)
-               for folder in (root, *root.parents)):
+    if not any(is_work_tree_top(folder) for folder in (root, *root.parents)):
         reason = environment(root)
         if reason:   # the scan root itself: nothing in it is read
             return [], [('./', reason)]
@@ -635,13 +641,26 @@ def arguments(argv):
                              'repeat for several reports')
     parser.add_argument('--base-sarif', type=Path, action='append', metavar='FILE',
                         help='with --import-sarif and --base: a report of the base version; repeat for several')
+    parser.add_argument('--store', metavar='FILE',
+                        help='also record the run and each finding\'s lifecycle in this SQLite file; needs '
+                             '--repository and DIRECTORY at the top of a git work tree')
+    parser.add_argument('--repository', metavar='NAME', help='with --store: the name the findings are stored under')
     args = parser.parse_args(argv)
     if args.github_annotations and args.json:
         parser.error('--github-annotations cannot be used with --json: the commands would not be JSON')
+    if (args.store is None) != (args.repository is None):
+        parser.error('--store and --repository are used together')
+    if args.store == '':
+        parser.error('--store needs a file name')
+    if args.repository is not None and (not args.repository.strip() or LINE_BREAKING.search(args.repository)):
+        parser.error('--repository needs a name without control characters')
     try:
         if not is_mode(args.directory, stat.S_ISDIR):
             parser.error(f'not a directory: {args.directory}')
         args.root = checked(args.directory.resolve)
+        if args.store is not None and not is_work_tree_top(args.root):
+            parser.error('--store needs DIRECTORY to be the top folder of a git work tree: stored paths are '
+                         'relative to the repository root')
     except Unchecked as error:
         parser.error(f'{args.directory}: {error.reason}')
     if args.base == '':   # every check below reads an empty ref as "no --base", which would run a full scan
@@ -827,6 +846,39 @@ def imported(args):
             'conclusion': gate(findings)}
 
 
+# A full scan is complete for this scope: the same rules and severity floor. A finding seen under other rules is
+# never marked fixed by it, since a changed or removed rule, not a fix, may be why it is gone.
+SCAN_SCOPE = 'scan, rules ' + hashlib.sha256(OFFLINE_RULESET.encode()).hexdigest()[:16]
+
+
+def stored(args, result):
+    """Record the run in the --store before any output file is written. Returns ERROR when it can't be recorded.
+
+    Only a full scan is a complete run, which can mark a finding it no longer sees fixed: a --base scan reads only the
+    changed files, and sast-triage can't tell whether an imported report covered the whole repository.
+    """
+    if args.import_sarif:
+        scope = 'imported reports'
+    else:
+        floor = _severity_floor(os.getenv('PRSEC_SEMGREP_MIN_SEVERITY'))
+        scope = f'{SCAN_SCOPE}, severity floor {floor or "none"}'
+    try:
+        summary = record_run(args.store, args.repository, scope, not (args.base or args.import_sarif),
+                             result['findings'], [path for path, _ in result['left_out']])
+    except StoreError as error:
+        print(f'error: cannot record the run in the store {log_safe(args.store)}, no result issued.\n'
+              f'{log_safe(str(error))}', file=sys.stderr)
+        return ERROR
+    if summary['run'] is None:
+        print('store: the same findings as the latest run of this scope, nothing recorded.', file=sys.stderr)
+    else:
+        print(f"store: run {summary['run']} recorded, {summary['seen']} findings: {summary['new']} first seen, "
+              f"{summary['reintroduced']} reintroduced, {summary['fixed']} fixed"
+              + (f", {summary['unidentified']} without a fingerprint not stored" if summary['unidentified'] else '')
+              + '.', file=sys.stderr)
+    return None
+
+
 def write_outputs(args, result):
     """Write the --sarif and --markdown files, as one result. Returns ERROR when they can't be written, else None.
 
@@ -943,7 +995,8 @@ def print_report(args, result):
 def main(argv=None):
     args = arguments(argv)
     result = imported(args) if args.import_sarif else scanned(args)
-    if result == ERROR or write_outputs(args, result) == ERROR:
+    if (result == ERROR or (args.store is not None and stored(args, result) == ERROR)
+            or write_outputs(args, result) == ERROR):
         return ERROR
     print_report(args, result)
     return FAIL if result['conclusion'] == 'failure' else PASS

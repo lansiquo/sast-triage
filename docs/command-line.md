@@ -16,8 +16,8 @@ the files a scan skips, the package build and the exit codes.
 ## Options
 
 ```text
-scan_repo.py DIRECTORY [--base REF] [--json] [--markdown FILE] [--sarif FILE] [--timeout SECONDS] [--github-annotations]
-scan_repo.py DIRECTORY --import-sarif FILE [--base REF --base-sarif FILE] [--json] [--markdown FILE] [--sarif FILE] [--github-annotations]
+scan_repo.py DIRECTORY [--base REF] [--json] [--markdown FILE] [--sarif FILE] [--timeout SECONDS] [--github-annotations] [--store FILE --repository NAME]
+scan_repo.py DIRECTORY --import-sarif FILE [--base REF --base-sarif FILE] [--json] [--markdown FILE] [--sarif FILE] [--github-annotations] [--store FILE --repository NAME]
 ```
 
 | Option | Effect |
@@ -30,6 +30,7 @@ scan_repo.py DIRECTORY --import-sarif FILE [--base REF --base-sarif FILE] [--jso
 | `--sarif FILE` | Also writes the findings as a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/) file |
 | `--import-sarif FILE` | Triages the findings of a SARIF report instead of scanning: see [Imported reports](#imported-reports). Repeat it for several reports |
 | `--base-sarif FILE` | With `--import-sarif` and `--base`, a report of the base version. Repeat it for several reports |
+| `--store FILE`, `--repository NAME` | Also records the run and each finding's lifecycle (first seen, fixed, reintroduced) in the SQLite file `FILE`, under the repository name `NAME`; `DIRECTORY` must be the top folder of a git work tree. See [Finding store](store.md) |
 | `--github-annotations` | Also prints, after the report, one GitHub Actions [workflow command](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands) per finding, which GitHub shows as an annotation on the workflow run and on the pull request's files |
 
 ## SARIF and annotations
@@ -146,7 +147,7 @@ it.
 |---|---|
 | 0 | The gate passes: no new P1 finding, or nothing to scan |
 | 1 | The gate fails: at least one new P1 finding |
-| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, a `--markdown` or `--sarif` destination that can't be written, or with `--import-sarif`: a report that is not a regular file, is over 16 MiB or is malformed, reports that name different repositories, `--base` without `--base-sarif`, or a finding in a file that is missing, a symbolic link or over 1 MiB |
+| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, a `--markdown` or `--sarif` destination that can't be written, a `--store` that can't be used (see [Finding store](store.md#failures)), or with `--import-sarif`: a report that is not a regular file, is over 16 MiB or is malformed, reports that name different repositories, `--base` without `--base-sarif`, or a finding in a file that is missing, a symbolic link or over 1 MiB |
 
 With exit status 2 no result is issued:
 
