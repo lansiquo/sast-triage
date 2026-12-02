@@ -5,14 +5,15 @@ Owner: Robin. Adopted 2026-11-11.
 Owner-approved order of work for sast-triage. Items are built one at a time, lowest step first.
 Status changes only through merged pull requests.
 
-sast-triage is a diff-aware SAST gate for Python, JavaScript and TypeScript (CLI, GitHub Action, GitHub App; v2.6.4). This roadmap takes it to a multi-tool, multi-tenant platform: five quick wins (Step 1), then Robin's Phases 0–6 (Steps 2–8). Each item is one week-sized PR.
+sast-triage is a diff-aware SAST gate for Python, JavaScript and TypeScript (CLI, GitHub Action, GitHub App; v2.6.5). This roadmap takes it to a multi-tool, multi-tenant platform: five quick wins (Step 1), then Robin's Phases 0–6 (Steps 2–8). Steps 9 and 10 add research-backed work: findings a developer can act on, then two later experiments. Each item is one week-sized PR.
 
-Merging approves order and acceptance, never a `Needs owner` decision or any dependency, deployment, workflow, hosting, release or trust-boundary change. "Done when" gates need real evidence, and the next step waits for them. Steps 2–8 have one row per item; full Why, Out of scope and Touches arrive by roadmap PR before a step becomes current.
+Merging approves order and acceptance, never a `Needs owner` decision or any dependency, deployment, workflow, hosting, release or trust-boundary change. "Done when" gates need real evidence, and the next step waits for them. Steps 2–10 have one row per item; full Why, Out of scope and Touches arrive by roadmap PR before a step becomes current.
 
 ## Where it stands today
 
 - One engine, three surfaces; findings are new or pre-existing against the base, ranked P1–P3; only a new P1 fails the gate.
 - Fail closed everywhere; 41 service-owned rules (8 taint-mode); 204 tests on Python 3.11–3.14.
+- SARIF import (Step 3, `--import-sarif`) is on the default branch only: release v2.6.5 does not contain `analyzers/sarif_import.py`, and CHANGELOG.md lists the import under "Unreleased".
 
 | Dimension | Today | Enterprise bar |
 |---|---|---|
@@ -30,6 +31,8 @@ Merging approves order and acceptance, never a `Needs owner` decision or any dep
 ## Where to start
 
 First, in weeks, not months: Step 2, the biggest credibility jump; Step 3, the defining architectural move; then Step 4, which every later enterprise feature needs. Steps 2–4 stand on their own; Steps 5–8 are a multi-quarter build.
+
+Step 9 is the one exception to step-number order: it is built after Step 4 and before Step 5, because clearer findings, preserved evidence and readable scan completion help a developer on one repository without a hosted service. Its number is higher only because item IDs are never renumbered. Steps 5–8 follow Step 9. Step 10 is last: two separate experiments, each started only after Step 8.
 
 ## Step 1: Quick wins (no owner decisions)
 
@@ -208,13 +211,53 @@ Done when: the service emits metrics and alerts, every release ships signed with
 | F-8.4 | Specify release provenance and recurring supply-chain checks | S | planned | Needs owner | Valid and invalid evidence examples have expected verification outcomes. |
 | F-8.5 | Map controls and prepare external assurance | M | planned | Needs owner | The threat model maps each new data flow to a control, test or open owner gate. |
 
+## Step 9: Findings a developer can act on
+
+Goal: Show why each finding is reported and ranked, what to do about it and what the scan covered, on the command line and in existing reports.
+
+Built after Step 4 and before Step 5 (see "Where to start").
+
+Done when: a developer can read, from a scan's existing outputs, each finding's guidance, supplied evidence and priority reason, and what the run covered and how long it took.
+
+| ID | Item | Size | Status | Owner | Acceptance |
+|---|---|---|---|---|---|
+| F-9.1 | Show rule guidance with each finding | M | planned | Needs owner | Written when the owner decision is recorded. |
+| F-9.2 | Suggest fixes for selected rules | M | planned | Needs owner | Written when the owner decision is recorded. |
+| F-9.3 | Preserve scanner provenance and supplied trace context | M | planned | Needs owner | Written when the owner decision is recorded. |
+| F-9.4 | Show why a finding has its priority | S | planned | Needs owner | Written when the owner decision is recorded. |
+| F-9.5 | Report scan completion, coverage and elapsed time | M | planned | Needs owner | Written when the owner decision is recorded. |
+
+Why, one sentence per item:
+
+- F-9.1: A finding prints a "Suggested fix" line only when its rule supplies one (`analyzers/semgrep_runner.py`), so most findings say what is wrong but not what to do.
+- F-9.2: No rule file under `rules/` defines a `fix:` and imported findings carry none (`"fix": None` in `analyzers/sarif_import.py`), so suggestions start with selected rules, not every rule.
+- F-9.3: The SARIF import keeps the reporting tool's name but reads no trace context from a report (`analyzers/sarif_import.py`), so evidence a scanner supplied is lost before a developer sees it.
+- F-9.4: Triage records why a finding is new (`new_because` in `analyzers/triage.py`) but no reason for its P1–P3 rank.
+- F-9.5: A scan lists skipped paths (`skipped_paths()` in `scan_repo.py`) but reports no elapsed time, and the only performance limit today is a timeout; this is the local part of F-7.4.
+
+## Step 10: Later experiments
+
+Goal: Test, one at a time and after Step 8, whether two unproven ideas improve triage before either becomes a feature.
+
+Done when: each experiment has a written result that says whether to build the feature.
+
+| ID | Item | Size | Status | Owner | Acceptance |
+|---|---|---|---|---|---|
+| F-10.1 | Experiment: entry-point reachability as triage context | L | planned | Needs owner | Written when the owner decision is recorded. |
+| F-10.2 | Experiment: optional model-written explanations | M | planned | Needs owner | Written when the owner decision is recorded. |
+
+Why, one sentence per item:
+
+- F-10.1: Rules match within one file (README.md, "Scope and limits"), so whether a finding can be reached from a route or handler is unknown today.
+- F-10.2: A scan needs no network (README.md, docs/command-line.md), so a model-written explanation is a separate experiment, after the deterministic guidance of F-9.1.
+
 ## Cross-cutting tracks
 
 - Packaging and release: versioned package, pinned CLI, signed image, changelog-derived release notes (F-2.4, F-8.4).
 - Testing: fail-closed discipline plus adapter contract, GitHub sandbox, property and load tests behind CI coverage gates.
 - Documentation: docs site, integration guides, operator runbook, API reference.
 - Security of the tool: current threat model; scheduled dependency and scanner-image audits.
-- Performance budgets: end-to-end latency budgets beside the 1 MiB and timeout limits (F-7.4).
+- Performance budgets: end-to-end latency budgets beside the 1 MiB and timeout limits (F-9.5, F-7.4).
 
 ### Native rule coverage
 
