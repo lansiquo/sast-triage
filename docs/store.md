@@ -176,7 +176,8 @@ same line, with no traceback. The store's bytes are unchanged, no run is recorde
 - any existing file that is not a sast-triage store, including zero-length, one-byte, two-byte and
   random-byte files, or a foreign SQLite database (even one with no tables);
 - a store that is truncated or corrupt (`PRAGMA quick_check`);
-- a store from a newer schema version than this sast-triage supports;
+- a store with an unknown schema version, including a negative version or a newer version than this
+  sast-triage supports;
 - a store another process is writing for more than 5 seconds (locked);
 - a store that can't be created or opened, such as one in a missing folder or a folder's name. No new
   file is left behind. `--accept-risk`, `--adopt-baseline` and `--list-findings` never create a store.

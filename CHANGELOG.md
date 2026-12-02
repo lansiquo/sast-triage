@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- **A negative finding-store schema version raised a traceback; it now exits 2 with a one-line error and leaves the store unchanged.** For example, a store with `PRAGMA user_version = -1` is refused by `--list-findings`, `--accept-risk`, `--adopt-baseline` and a scan with `--store`; only known schema versions can be migrated. [W-sast-triage-F-4.3]
 - **`--store` overwrote existing empty or one-byte files; it now refuses every existing file that is not already a sast-triage store.** For example, `scan_repo.py . --store findings.db --repository acme/web` with an empty `findings.db` exits 2 with a one-line error, preserves its bytes, records no run and writes no report, Markdown or SARIF. Only a path that does not exist creates a new store. [W-sast-triage-F-4.1]
 - **Clicking Re-run on the GitHub App's check was ignored; it now scans the requested current PR head again and completes a new Check Run.** For example, after the rate-limit message asks you to re-run later, `check_run.rerequested` (or `check_suite.rerequested`) now reaches the normal scan pipeline. Other apps' checks are ignored; durable redeliveries deduplicate while a new re-request creates fresh work. [W-sast-triage-70]
 

@@ -208,7 +208,7 @@ def _transaction(store: str, when: str, create: bool = False):
 
 
 def _check(db: sqlite3.Connection, created: bool) -> None:
-    """A store SQLite reads as intact, at this schema version or an older one, and a sast-triage store."""
+    """A store SQLite reads as intact, at a known schema version, and a sast-triage store."""
     problems = [row[0] for row in db.execute('PRAGMA quick_check')]
     if problems != ['ok']:
         raise sqlite3.DatabaseError('database disk image is malformed')
@@ -217,7 +217,7 @@ def _check(db: sqlite3.Connection, created: bool) -> None:
         raise sqlite3.DatabaseError(f'schema version {version} is newer than this sast-triage supports '
                                     f'({SCHEMA_VERSION}); use the newer sast-triage that wrote it')
     # SQLite accepts empty and even one-byte files as new databases. Only a file we created is new.
-    if version == 0 and not created:
+    if version not in MIGRATIONS and not (version == 0 and created):
         raise sqlite3.DatabaseError('the file is a SQLite database but not a sast-triage store')
 
 
