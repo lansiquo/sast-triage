@@ -2494,6 +2494,20 @@ def test_a_finding_absent_from_the_base_stays_new_despite_a_matching_partial_fin
                     base_reports=[sarif(('js/eval', 'app.js', 8, 'error'))]) == 1
 
 
+@pytest.mark.parametrize('uri', ['app.js\u200b', 'app%E2%80%8B.js', 'no/such.js', 'link.js', 'big.js'])
+def test_with_base_every_reported_path_is_checked_before_unchanged_files_are_left_out(tmp_path, capsys, uri):
+    root = changed_repository(tmp_path)
+    (root / 'link.js').symlink_to('app.js')
+    (root / 'big.js').write_text('x = 1\n' * 200_000)   # over 1 MiB
+    status = imported(root, '--base', 'main', reports=[sarif(('js/eval', uri, 1, 'error'))], base_reports=[sarif()])
+    captured = capsys.readouterr()
+    assert status == 2 and captured.out == '' and 'no result issued' in captured.err and 'Traceback' not in captured.err
+    # A file that exists and did not change is still left out and counted, as a --base scan leaves it out.
+    assert imported(root, '--base', 'main', reports=[sarif(('js/eval', 'lib.js', 1, 'error'))],
+                    base_reports=[sarif()]) == 0
+    assert labels(capsys)[0]['findings_left_out'] == 1
+
+
 def test_import_usage_errors_exit_2(tmp_path, capsys):
     root = project(tmp_path / 'project', REPORTED)
     report = str(FIXTURES / 'semgrep.sarif')
@@ -2511,6 +2525,23 @@ def nested_report(depth):
     return '{"version": "2.1.0", "runs": [], "x": ' + '[' * depth + ']' * depth + '}'
 
 
+def rule_report(rule_id, reference):
+    """A report whose one result, with no level of its own, refers to its rule by `rule_id` and `reference`."""
+    rules = [{'id': 'js/eval', 'properties': {'security-severity': '9.0'}}, {'id': 'other'}]
+    result = {'ruleId': rule_id, 'rule': reference, 'message': {'text': 'Risk'}, 'locations': [{'physicalLocation': {
+        'artifactLocation': {'uri': 'src/server.js'}, 'region': {'startLine': 1}}}]}
+    return json.dumps({'version': '2.1.0', 'runs': [{'tool': {'driver': {'name': 'CodeQL', 'rules': rules}},
+                                                     'results': [result]}]}).encode()
+
+
+def test_a_result_that_names_its_rule_by_id_and_index_takes_the_rule_severity(tmp_path, capsys):
+    root = project(tmp_path / 'project', REPORTED)
+    for reference in ({}, {'id': 'js/eval'}, {'id': 'js/eval', 'index': 0}):
+        assert imported(root, reports=[rule_report('js/eval', reference)]) == 1
+        report, found = labels(capsys)
+        assert found == [('P1', True, 'src/server.js', 1, 'js/eval')] and report['findings'][0]['severity'] == 'CRITICAL'
+
+
 HOSTILE_REPORTS = {
     'not JSON': b'{"version": "2.1.0", "runs": [',
     'not SARIF 2.1.0': json.dumps({'version': '2.0.0', 'runs': []}).encode(),
@@ -2524,6 +2555,16 @@ HOSTILE_REPORTS = {
     'a byte order mark': b'\xef\xbb\xbf' + sarif().encode(),
     'a duplicate key': sarif().replace('"version": "2.1.0"', '"version": "2.1.0", "version": "2.1.0"').encode(),
     'a run that failed': sarif(invocations=[{'executionSuccessful': False}]).encode(),
+    'a tool error level in a list': sarif(invocations=[{'executionSuccessful': True, 'toolExecutionNotifications': [
+        {'level': ['error'], 'message': {'text': 'failed'}}]}]).encode(),
+    'a tool error level with a space': sarif(invocations=[{'executionSuccessful': True, 'toolExecutionNotifications': [
+        {'level': 'error ', 'message': {'text': 'failed'}}]}]).encode(),
+    'a rule id that names no rule': rule_report('js/eval\u200b', {'id': 'js/eval\u200b'}),
+    'a rule index on another rule': rule_report('other', {'id': 'other', 'index': 0}),
+    'a result kind in a list': sarif(('r', 'app/util.py', 4, 'error')).replace(
+        '"ruleId"', '"kind": ["fail"], "ruleId"').encode(),
+    'a uriBaseId that is null': sarif(('r', 'app/util.py', 4, 'error')).replace(
+        '"uri":', '"uriBaseId": null, "uri":').encode(),
 }
 HOSTILE_PATHS = ['../outside.py', '/etc/passwd', 'file:///etc/passwd', '%2e%2e/outside.py', 'app/../../x.py',
                  'C:/x.py', 'app\\util.py', 'linked/util.py', 'missing.py', 'big.py']

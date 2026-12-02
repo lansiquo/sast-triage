@@ -31,6 +31,7 @@ DEFAULT_LEVEL = "warning"       # SARIF 2.1.0, 3.27.10: no level on the result o
 
 RESULT_KINDS = {"fail", "pass", "review", "open", "notApplicable", "informational"}
 SOURCE_ROOT = "%SRCROOT%"
+Rule = Tuple[int, int, Dict[str, Any]]   # a rule's component (0 the driver, n extension n - 1), index, object
 
 BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 # Control characters (C0, DEL and C1, which include terminal escapes) and the bidirectional
@@ -214,31 +215,36 @@ def _check_invocations(invocations: Any, where: str) -> None:
         notes = invocation.get("toolExecutionNotifications", [])
         if not isinstance(notes, list) or not all(isinstance(note, dict) for note in notes):
             raise SarifImportError(f"{where}: invalid toolExecutionNotifications")
-        if any(note.get("level") == "error" for note in notes):
-            raise SarifImportError(f"{where}: the tool reported an error")
+        for note in notes:
+            if _known(note.get("level", DEFAULT_LEVEL), LEVEL_SEVERITY, f"{where}: notification level") == "error":
+                raise SarifImportError(f"{where}: the tool reported an error")
 
 
-def _rules(tool: Dict[str, Any], where: str, budget: Dict[str, int]) -> Dict[str, Dict[str, Any]]:
-    """Rules by id from tool.driver and tool.extensions (CodeQL query packs). An id may appear once."""
+def _rules(tool: Dict[str, Any], where: str, budget: Dict[str, int]) -> Tuple[Dict[str, Rule], int]:
+    """Rules by id from tool.driver and tool.extensions (CodeQL query packs), and the number of extensions.
+
+    Each id maps to (component, index, rule): component 0 is the driver and n is extension n - 1, and index
+    is the rule's place in that component's rules. An id may appear once.
+    """
     components = [tool["driver"]]
     extensions = tool.get("extensions", [])
     if not isinstance(extensions, list):
         raise SarifImportError(f"{where}: tool.extensions must be a list")
     components.extend(extensions)
-    rules: Dict[str, Dict[str, Any]] = {}
-    for component in components:
+    rules: Dict[str, Rule] = {}
+    for number, component in enumerate(components):
         listed = component.get("rules", []) if isinstance(component, dict) else None
         if not isinstance(listed, list):
             raise SarifImportError(f"{where}: rules must be a list")
         budget["rules"] -= len(listed)
         if budget["rules"] < 0:
             raise SarifImportError(f"the report has over {MAX_RULES} rules")
-        for rule in listed:
+        for index, rule in enumerate(listed):
             rule_id = _text(rule.get("id") if isinstance(rule, dict) else None, f"{where}: rule id")
             if rule_id in rules:
                 raise SarifImportError(f"{where}: a rule id appears twice")
-            rules[rule_id] = rule
-    return rules
+            rules[rule_id] = (number, index, rule)
+    return rules, len(extensions)
 
 
 def _uri_bases(declared: Any, where: str) -> Dict[str, str]:
@@ -265,14 +271,11 @@ def _uri_bases(declared: Any, where: str) -> Dict[str, str]:
     return bases
 
 
-def _read_result(result: Any, where: str, rules: Dict[str, Dict[str, Any]],
+def _read_result(result: Any, where: str, rules: Tuple[Dict[str, Rule], int],
                  bases: Dict[str, str]) -> Optional[Dict[str, Any]]:
     if not isinstance(result, dict):
         raise SarifImportError(f"{where}: not an object")
-    kind = result.get("kind", "fail")
-    if kind not in RESULT_KINDS:
-        raise SarifImportError(f"{where}: unknown kind")
-    if kind != "fail":
+    if _known(result.get("kind", "fail"), RESULT_KINDS, f"{where}: kind") != "fail":
         return None   # pass, review, open, notApplicable, informational: not findings
     rule_ref = result.get("rule", {})
     if not isinstance(rule_ref, dict):
@@ -287,7 +290,7 @@ def _read_result(result: Any, where: str, rules: Dict[str, Dict[str, Any]],
     if not isinstance(locations, list) or not locations:
         raise SarifImportError(f"{where}: no file location")
     path, start_line, end_line = [_location(item, where, bases) for item in locations][0]
-    rule = rules.get(rule_id, {})
+    rule = _rule(result, rule_ref, rule_id, rules, where)
     severity = _severity(result, rule, where)
     tags = _tags(rule, where)
     return {
@@ -300,14 +303,42 @@ def _read_result(result: Any, where: str, rules: Dict[str, Dict[str, Any]],
     }
 
 
+def _rule(result: Dict[str, Any], reference: Dict[str, Any], rule_id: str, rules: Tuple[Dict[str, Rule], int],
+          where: str) -> Dict[str, Any]:
+    """The rule a result names (SARIF 2.1.0, 3.27.5 to 3.27.7): the one its id names in the run's rules.
+
+    When the run has rules, the id must name one of them. A rule index (ruleIndex or rule.index, -1 for
+    none) and rule.toolComponent's extension index, when given, must lead to that same rule. With no rules
+    in the run and no index there is no rule, and the result's own level, or SARIF's default, decides.
+    """
+    by_id, extensions = rules
+    given = (result.get("ruleIndex", -1), reference.get("index", -1))
+    if any(type(index) is not int or index < -1 for index in given):
+        raise SarifImportError(f"{where}: a rule index must be a whole number, -1 or more")
+    indexes = set(given) - {-1}
+    if len(indexes) > 1:
+        raise SarifImportError(f"{where}: ruleIndex and rule.index differ")
+    component = 0 if indexes else None   # an index without a toolComponent is into the driver's rules
+    if "toolComponent" in reference:
+        tool = reference["toolComponent"]
+        number = tool.get("index") if isinstance(tool, dict) else None
+        if type(number) is not int or not 0 <= number < extensions:
+            raise SarifImportError(f"{where}: rule.toolComponent must give the index of a tool extension")
+        component = number + 1
+    if not by_id and not indexes:
+        return {}
+    found = by_id.get(rule_id)
+    if found is None or component not in (None, found[0]) or indexes - {found[1]}:
+        raise SarifImportError(f"{where}: ruleId and its index do not name one rule in the run's rules")
+    return found[2]
+
+
 def _location(location: Any, where: str, bases: Dict[str, str]) -> Tuple[str, int, int]:
     physical = location.get("physicalLocation") if isinstance(location, dict) else None
     if not isinstance(physical, dict):
         raise SarifImportError(f"{where}: no file location")
     artifact = _object_at(physical, "artifactLocation", where)
-    base = artifact.get("uriBaseId", SOURCE_ROOT)
-    if base not in bases:
-        raise SarifImportError(f"{where}: undeclared or unsupported uriBaseId")
+    base = _known(artifact.get("uriBaseId", SOURCE_ROOT), bases, f"{where}: uriBaseId")
     uri = artifact.get("uri")
     if not isinstance(uri, str):
         raise SarifImportError(f"{where}: no file uri")
@@ -359,9 +390,7 @@ def _severity(result: Dict[str, Any], rule: Dict[str, Any], where: str) -> str:
         if not isinstance(configuration, dict):
             raise SarifImportError(f"{where}: rule defaultConfiguration must be an object")
         level = configuration.get("level", DEFAULT_LEVEL)
-    if level not in LEVEL_SEVERITY:
-        raise SarifImportError(f"{where}: unknown level")
-    return LEVEL_SEVERITY[level]
+    return LEVEL_SEVERITY[_known(level, LEVEL_SEVERITY, f"{where}: level")]
 
 
 def _tags(rule: Dict[str, Any], where: str) -> List[str]:
@@ -390,6 +419,13 @@ def _fingerprint(fingerprints: Any, where: str) -> Optional[str]:
     for key in fingerprints:
         _text(fingerprints[key], f"{where}: partialFingerprints value")
     return fingerprints[min(fingerprints)]
+
+
+def _known(value: Any, known, where: str) -> str:
+    """`value` when it is one of the `known` strings. Any other value or type, including null, is malformed."""
+    if not isinstance(value, str) or value not in known:
+        raise SarifImportError(f"{where}: not one of the known values")
+    return value
 
 
 def _object_at(parent: Dict[str, Any], key: str, where: str) -> Dict[str, Any]:

@@ -81,10 +81,16 @@ yields no findings, never part of a list.
 ### What is read
 
 - A result is a finding when its `kind` is `fail` or missing. `pass`, `review`, `open`, `notApplicable`
-  and `informational` results are not findings; any other kind is malformed.
+  and `informational` results are not findings; any other kind, or a `kind` that is not a string, such as
+  `null` or a list, is malformed.
 - Suppressed results still count, so a `nosemgrep` comment in the scanned code never hides a finding.
 - Rule: `ruleId` (or `rule.id`; if both are given they must match), looked up by id in
-  `tool.driver.rules` and `tool.extensions[].rules`. An id listed twice is malformed.
+  `tool.driver.rules` and `tool.extensions[].rules`. An id listed twice is malformed. When the run lists
+  any rules, the id must name one of them, exactly. A rule index, `ruleIndex` or `rule.index` (`-1` means
+  none), must be a whole number and name that same rule: in `tool.driver.rules`, or in the extension that
+  `rule.toolComponent.index` gives. Two indexes that differ, an index that names another rule or none, and
+  a `rule.toolComponent` without a valid extension index are malformed. Only a run that lists no rules may
+  have results whose ids name none.
 - Message: `message.text`, also used as the title.
 - Location: the first entry of `locations`, and every entry must be a valid file location (below).
   Lines are `region.startLine` and `region.endLine`, or the start line when the end is missing. Both must
@@ -102,8 +108,9 @@ yields no findings, never part of a list.
 - Fixes, confidence and likelihood are not imported, so a rule's precision never lowers a priority.
 - A run must have a `results` list; a missing one means the tool did not finish. A run whose `invocations`
   report `executionSuccessful` other than `true`, or a `toolExecutionNotifications` entry with level
-  `error`, is a failed scan, and a failed scan is malformed. A run with an empty `results` list has no
-  findings.
+  `error`, is a failed scan, and a failed scan is malformed. A notification's level must be `none`,
+  `note`, `warning` or `error`, or missing (`warning`); any other value or type is malformed. A run with an
+  empty `results` list has no findings.
 
 ### File locations
 
@@ -123,7 +130,7 @@ malformed.
   rather than read as a name that a second decode would turn into `..`.
 - `uriBaseId` is missing or `%SRCROOT%`, the repository root whatever path the report declares for it, or
   another name declared in the run's `originalUriBaseIds` with a relative `uri` ending in `/` that passes
-  the same checks and is based on nothing or on `%SRCROOT%`.
+  the same checks and is based on nothing or on `%SRCROOT%`. Any other value, `null` included, is malformed.
 
 The path that is returned is relative, uses `/`, and stays inside the repository under POSIX and Windows
 rules alike.
@@ -155,9 +162,9 @@ absent, so `0.0` on a rule at level `error` is HIGH. Anything else in `security-
 0, text that is not a number, `NaN`) is malformed.
 
 Without a security severity, the result's `level` decides, or else the rule's
-`defaultConfiguration.level`, or else `warning`, SARIF's default. Semgrep's SARIF puts its rule severity
-there: ERROR is `error`, WARNING is `warning` and INFO is `note`, so an imported Semgrep finding gets the
-severity its own scan would give.
+`defaultConfiguration.level`, or else `warning`, SARIF's default, which also applies to a result in a run
+that lists no rules. Semgrep's SARIF puts its rule severity there: ERROR is `error`, WARNING is `warning`
+and INFO is `note`, so an imported Semgrep finding gets the severity its own scan would give.
 
 | Level | Severity |
 |---|---|
@@ -166,8 +173,9 @@ severity its own scan would give.
 | `note` | LOW |
 | `none` | LOW |
 
-Any other level, including `ERROR` in capitals or `null`, is malformed. So a Semgrep rule at level
-`error` and a CodeQL rule with `security-severity` 7.8 are both HIGH, and both are P1 in runtime code.
+Any other level, including `ERROR` in capitals, `null`, a number or a list, is malformed. So a Semgrep
+rule at level `error` and a CodeQL rule with `security-severity` 7.8 are both HIGH, and both are P1 in
+runtime code.
 
 ### Limits
 

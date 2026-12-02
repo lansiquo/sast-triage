@@ -912,9 +912,16 @@ def imported(args):
               file=sys.stderr)
         return ERROR
     head, root, previous, skipped = reports['head'], args.root, {}, []
+    named = {f['path'] for f in head}
+    # The report's paths are read in the project: each must be a regular file there, as a scanned file must be,
+    # changed or not, so a path that names no file is refused before --base leaves out the unchanged ones.
+    problem = unusable_files(root, sorted(named), reported=True)
+    if problem:
+        print(problem, file=sys.stderr)
+        return ERROR
     if args.base:
         try:
-            changed, previous, skipped = changes_since(root, args.base, {f['path'] for f in head})
+            changed, previous, skipped = changes_since(root, args.base, named)
         except DiffError as error:
             print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
                   file=sys.stderr)
@@ -924,11 +931,6 @@ def imported(args):
     findings = [f for f in head if f['path'] in changed]
     not_changed = len(head) - len(findings)   # with --base: in files not changed since the base, or skipped
     files = sorted({f['path'] for f in findings})
-    # The report's paths are read in the project: each must be a regular file there, as a scanned file must be.
-    problem = unusable_files(root, files, reported=True)
-    if problem:
-        print(problem, file=sys.stderr)
-        return ERROR
 
     def scan_base(olds):
         return imported_base(root, args.base, olds, reports['base'])

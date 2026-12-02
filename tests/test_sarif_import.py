@@ -186,6 +186,10 @@ DOCUMENT_REFUSED = {
     "invocation without outcome": lambda d: d["runs"][0]["invocations"][0].pop("executionSuccessful"),
     "tool error": lambda d: d["runs"][0]["invocations"][0].update(
         toolExecutionNotifications=[{"level": "error", "message": {"text": "parse error"}}]),
+    "tool error level in a list": lambda d: d["runs"][0]["invocations"][0].update(
+        toolExecutionNotifications=[{"level": ["error"], "message": {"text": "parse error"}}]),
+    "tool error level with a space": lambda d: d["runs"][0]["invocations"][0].update(
+        toolExecutionNotifications=[{"level": "error ", "message": {"text": "parse error"}}]),
     "duplicate rule id": lambda d: d["runs"][0]["tool"]["driver"]["rules"].append({"id": "example.js-debug-log"}),
     "rule without id": lambda d: d["runs"][0]["tool"]["driver"]["rules"].append({}),
     "rules not a list": lambda d: d["runs"][0]["tool"]["driver"].update(rules={}),
@@ -502,6 +506,122 @@ def test_levels_map_to_severities(result_level, rule_level, severity):
 def test_unknown_levels_are_malformed(change):
     with pytest.raises(SarifImportError):
         load(semgrep_with(change))
+
+
+# Every field read as one of SARIF's known strings: any other type or string is malformed, never a traceback.
+KNOWN_STRING_FIELDS = {
+    "kind": (lambda v: with_result(kind=v), "fail"),
+    "level": (lambda v: with_result(level=v), "error"),
+    "rule level": (lambda v: lambda d: d["runs"][0]["tool"]["driver"]["rules"][0].update(
+        defaultConfiguration={"level": v}), "error"),
+    "uriBaseId": (lambda v: lambda d: first_location(d)["artifactLocation"].update(uriBaseId=v), "%SRCROOT%"),
+    "notification level": (lambda v: lambda d: d["runs"][0]["invocations"][0].update(
+        toolExecutionNotifications=[{"level": v, "message": {"text": "note"}}]), "note"),
+}
+NOT_KNOWN_STRINGS = {
+    "list": lambda known: [known], "object": lambda known: {known: known}, "number": lambda known: 1,
+    "float": lambda known: 1.0, "true": lambda known: True, "false": lambda known: False,
+    "null": lambda known: None, "empty": lambda known: "", "space": lambda known: known + " ",
+    "other case": lambda known: known.swapcase(), "unknown": lambda known: "fatal",
+}
+
+
+@pytest.mark.parametrize("field", KNOWN_STRING_FIELDS)
+@pytest.mark.parametrize("value", NOT_KNOWN_STRINGS)
+def test_known_string_fields_of_any_other_type_or_value_are_malformed(field, value):
+    change, known = KNOWN_STRING_FIELDS[field]
+    assert load(semgrep_with(change(known)))   # the known value is read
+    with pytest.raises(SarifImportError):
+        load(semgrep_with(change(NOT_KNOWN_STRINGS[value](known))))
+
+
+# A result's rule is the one its id names in the run's rules; a rule index, when given, must name that rule.
+MINIMAL = {"version": "2.1.0", "runs": [{
+    "tool": {"driver": {"name": "CodeQL", "rules": [{
+        "id": "js/eval", "defaultConfiguration": {"level": "error"}, "properties": {"security-severity": "9.0"}}]}},
+    "results": [{"ruleId": "js/eval", "message": {"text": "Code injection"}, "locations": [{"physicalLocation": {
+        "artifactLocation": {"uri": "src/app.js"}, "region": {"startLine": 1}}}]}]}]}
+
+
+def minimal_with(change):
+    document = copy.deepcopy(MINIMAL)
+    change(document)
+    return document
+
+
+def codeql_with(change):
+    document = copy.deepcopy(CODEQL)
+    change(document)
+    return document
+
+
+def with_rule_reference(**fields):
+    def change(document):
+        reference = first_result(document)["rule"]
+        for key, value in fields.items():
+            if value is ...:
+                reference.pop(key)
+            else:
+                reference[key] = value
+    return change
+
+
+RULE_REFUSED = {
+    "id not in the rules": minimal_with(with_result(ruleId="js/eval\u200b")),
+    "id and rule.id not in the rules, index on a rule": minimal_with(with_result(ruleId="other",
+                                                                                 rule={"id": "other", "index": 0})),
+    "Semgrep id not in the rules": semgrep_with(with_result(ruleId="example.js-cross-site-scripting\u200b")),
+    "Semgrep id of another case": semgrep_with(with_result(ruleId="EXAMPLE.js-cross-site-scripting")),
+    "CodeQL ids not in the rules, index on a rule": codeql_with(lambda d: (
+        with_result(ruleId="js/reflected-xss\u200b")(d), with_rule_reference(id="js/reflected-xss\u200b")(d))),
+    "CodeQL index on another rule": codeql_with(with_rule_reference(index=2)),
+    "CodeQL ruleIndex on another rule": codeql_with(lambda d: (with_rule_reference(index=...)(d),
+                                                               with_result(ruleIndex=2)(d))),
+    "ruleIndex and rule.index differ": codeql_with(with_result(ruleIndex=1)),
+    "index past the rules": codeql_with(with_rule_reference(index=3)),
+    "index into the driver's empty rules": codeql_with(with_rule_reference(toolComponent=...)),
+    "toolComponent past the extensions": codeql_with(with_rule_reference(toolComponent={"index": 1})),
+    "toolComponent without an index": codeql_with(with_rule_reference(toolComponent={"name": "codeql/javascript-queries"})),
+    "toolComponent index as text": codeql_with(with_rule_reference(toolComponent={"index": "0"})),
+    "toolComponent not an object": codeql_with(with_rule_reference(toolComponent=0)),
+    "index as text": codeql_with(with_rule_reference(index="0")),
+    "index as boolean": codeql_with(with_rule_reference(index=False)),
+    "index as float": codeql_with(with_rule_reference(index=0.0)),
+    "index below -1": codeql_with(with_rule_reference(index=-2)),
+    "ruleIndex as a list": semgrep_with(with_result(ruleIndex=[0])),
+    "an index with no rules": minimal_with(lambda d: (d["runs"][0]["tool"]["driver"].pop("rules"),
+                                                      with_result(ruleIndex=0)(d))),
+}
+
+
+@pytest.mark.parametrize("name", RULE_REFUSED)
+def test_a_result_whose_id_or_index_names_no_rule_or_another_is_malformed(name):
+    with pytest.raises(SarifImportError):
+        load(RULE_REFUSED[name])
+
+
+RULE_ACCEPTED = {
+    "Semgrep ruleIndex of the rule": (SEMGREP, semgrep_with(with_result(ruleIndex=0))),
+    "Semgrep ruleIndex -1": (SEMGREP, semgrep_with(with_result(ruleIndex=-1))),
+    "CodeQL ruleIndex equal to rule.index": (CODEQL, codeql_with(with_result(ruleIndex=0))),
+    "CodeQL rule.index -1": (CODEQL, codeql_with(with_rule_reference(index=-1))),
+    "CodeQL no index": (CODEQL, codeql_with(with_rule_reference(index=...))),
+    "CodeQL id only": (CODEQL, codeql_with(lambda d: first_result(d).pop("rule"))),
+}
+
+
+@pytest.mark.parametrize("name", RULE_ACCEPTED)
+def test_a_result_whose_id_and_index_name_one_rule_reads_as_the_fixture(name):
+    fixture, document = RULE_ACCEPTED[name]
+    assert load(document) == load(fixture)
+
+
+def test_the_default_level_applies_only_with_no_rules_and_no_result_level():
+    assert [f["severity"] for f in load(MINIMAL)] == ["CRITICAL"]
+    no_rules = minimal_with(lambda d: d["runs"][0]["tool"]["driver"].pop("rules"))
+    assert [f["severity"] for f in load(no_rules)] == ["MEDIUM"]
+    no_rules_error = minimal_with(lambda d: (d["runs"][0]["tool"]["driver"].pop("rules"), with_result(level="error")(d)))
+    assert [f["severity"] for f in load(no_rules_error)] == ["HIGH"]
 
 
 def test_equivalent_high_severity_semgrep_and_codeql_findings_rank_identically():

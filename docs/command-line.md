@@ -80,8 +80,9 @@ scan_repo.py . --import-sarif semgrep.sarif --import-sarif codeql.sarif         
 scan_repo.py . --import-sarif head.sarif --base origin/main --base-sarif base.sarif             # changes since main
 ```
 
-- `DIRECTORY` is the checkout the report was made from. Each file a triaged finding names must be a regular file
-  there, not a symbolic link or reached through one, and at most 1 MiB.
+- `DIRECTORY` is the checkout the report was made from. Each file a finding names must be a regular file
+  there, not a symbolic link or reached through one, and at most 1 MiB, whether or not it changed since
+  `--base`: a path that names no such file stops the import before unchanged files are left out.
 - Without `--base`, every finding is new.
 - With `--base`, `--base-sarif` is required: a report of the base version, best made at the merge base.
   Only findings in files changed since the merge base are triaged, as a scan only scans those; `--json`
