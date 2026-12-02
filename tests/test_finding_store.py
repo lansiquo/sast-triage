@@ -207,19 +207,32 @@ def foreign(path):
         db.execute('CREATE TABLE notes (text TEXT)')
 
 
+def empty_sqlite(path):
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('VACUUM')
+
+
 def empty_text(path):
     path.write_text('')
     path.unlink()
     path.mkdir()                     # a folder where the file should be
 
 
-@pytest.mark.parametrize('make, reason', [
+INVALID_STORES = [
+    pytest.param(lambda path: path.write_bytes(b''), 'not a sast-triage store', id='zero-length'),
+    pytest.param(lambda path: path.write_bytes(b'x'), 'not a sast-triage store', id='one-byte'),
+    pytest.param(lambda path: path.write_bytes(b'xx'), 'file is not a database', id='two-byte'),
+    pytest.param(lambda path: path.write_bytes(b' '), 'not a sast-triage store', id='whitespace'),
+    pytest.param(lambda path: path.write_bytes(b'\x00'), 'not a sast-triage store', id='null-byte'),
     (corrupt, 'file is not a database'),
     (truncated, 'malformed'),
     (newer, f'schema version {SCHEMA_VERSION + 1} is newer'),
     (foreign, 'not a sast-triage store'),
-    (empty_text, 'cannot use the store'),
-])
+    (empty_sqlite, 'not a sast-triage store'),
+]
+
+
+@pytest.mark.parametrize('make, reason', INVALID_STORES + [(empty_text, 'cannot use the store')])
 def test_a_corrupt_truncated_newer_foreign_or_unopenable_store_fails_closed(tmp_path, make, reason):
     store = tmp_path / 'findings.db'
     make(store)
@@ -319,8 +332,8 @@ def test_store_off_and_store_on_print_the_same_report_and_exit_status(tmp_path, 
         assert on.out == off.out and off.err == '' and on.err.startswith('store: run 1 recorded')
 
 
-@pytest.mark.parametrize('make', [corrupt, truncated, newer, foreign])
-def test_command_line_fails_closed_on_a_hostile_store_with_no_output_written(tmp_path, capsys, make):
+@pytest.mark.parametrize('make, reason', INVALID_STORES)
+def test_command_line_fails_closed_on_a_hostile_store_with_no_output_written(tmp_path, capsys, make, reason):
     root = work_tree(tmp_path / 'repo', {'app.py': 'eval(data)'})
     store = tmp_path / 'findings.db'
     make(store)
@@ -329,7 +342,8 @@ def test_command_line_fails_closed_on_a_hostile_store_with_no_output_written(tmp
     assert main(root, store, '--markdown', str(summary), '--sarif', str(sarif)) == 2
     captured = capsys.readouterr()
     assert captured.out == '' and 'Traceback' not in captured.err
-    assert captured.err.startswith(f'error: cannot record the run in the store {store}, no result issued.\n')
+    assert captured.err.startswith(f'error: cannot record the run in the store {store}, no result issued. ')
+    assert len(captured.err.splitlines()) == 1 and reason in captured.err
     assert store.read_bytes() == before and not summary.exists() and not sarif.exists()
 
 
