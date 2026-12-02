@@ -141,3 +141,93 @@ def test_pull_request_flow_integration(monkeypatch, tmp_path):
     assert j["pr"] == prnum
     assert HEX40.match(j["head"]), f"bad head sha: {j.get('head')}"
     assert HEX40.match(j["base"]), f"bad base sha: {j.get('base')}"
+
+
+def _rerequest(event, app_id=123):
+    check = {'id': 987, 'app': {'id': app_id}, 'head_sha': 'a' * 40,
+             'name': 'PRSecurityScan'}
+    return {'action': 'rerequested', event: check, 'installation': {'id': 999},
+            'repository': {'name': 'repo', 'owner': {'login': 'owner'}}}
+
+
+def _deliver_rerequest(event, payload, delivery='rerun-1', signature='valid'):
+    body = json.dumps(payload).encode()
+    headers = {'X-GitHub-Event': event, 'X-GitHub-Delivery': delivery,
+               'Content-Type': 'application/json'}
+    if signature is not None:
+        headers['X-Hub-Signature-256'] = _sign('testsecret', body) if signature == 'valid' else signature
+    import app
+    return TestClient(app.app).post('/webhook', content=body, headers=headers)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('mode', ['local', 'durable'])
+@pytest.mark.parametrize('event', ['check_run', 'check_suite'])
+def test_rerequest_scans_same_head_and_completes_new_check(monkeypatch, tmp_path, mode, event):
+    import app
+    import worker
+    from job_store import JobStore
+    monkeypatch.setattr(app, 'MODE', mode)
+    monkeypatch.setattr(app, 'APP_ID', '123')
+    monkeypatch.setattr(app, 'ALLOWED_REPOSITORY', 'owner/repo')
+    monkeypatch.setattr(app, 'ALLOWED_INSTALLATION_ID', 999)
+    monkeypatch.setattr(app, 'JOB_DB', str(tmp_path / 'jobs.db'))
+    pr = {'number': 42, 'state': 'open',
+          'head': {'sha': 'a' * 40, 'repo': {'name': 'fork', 'owner': {'login': 'contributor'}}},
+          'base': {'sha': 'b' * 40, 'ref': 'main',
+                   'repo': {'name': 'repo', 'owner': {'login': 'owner'}}}}
+    reads, scans, created, completed = [], [], [], []
+
+    def read(url, *args, **kwargs):
+        reads.append(url)
+        if url.endswith('/pulls/42'):
+            return pr
+        assert url.endswith('/commits/' + 'a' * 40 + '/pulls')
+        return [pr]
+
+    def create(*args, **kwargs):
+        created.append(args)
+        return 'owner', 'repo', 988
+
+    def fetch(owner, repo, sha, paths, token, installation, workdir, **kwargs):
+        assert (owner, repo, sha) == ('owner', 'repo', 'a' * 40)
+        root = workdir / 'repo'
+        root.mkdir()
+        (root / 'bad.py').write_text('print(1)\n')
+        return root
+
+    monkeypatch.setattr(app, '_get_installation_token', lambda *args: 'fake')
+    monkeypatch.setattr(app, '_get_json', read)
+    monkeypatch.setattr(app, 'create_check_in_progress_with_fallback', create)
+    monkeypatch.setattr(app, '_post_json', lambda *a, **k: created.append(a) or {'id': 988})
+    monkeypatch.setattr(worker, 'find_existing_check', lambda *a: None)
+    monkeypatch.setattr(app, 'list_changed_files', lambda *a: {'bad.py': '@@ -0,0 +1 @@\n+print(1)'})
+    monkeypatch.setattr(app, 'fetch_files', fetch)
+    monkeypatch.setattr(app, 'run_semgrep', lambda *a, **k: scans.append(a) or [])
+    monkeypatch.setattr(app, 'complete_check_run', lambda *a: completed.append(a))
+    response = _deliver_rerequest(event, _rerequest(event))
+    assert response.status_code == 200, response.text
+    if mode == 'durable':
+        assert reads == [], 'The durable listener must not call GitHub'
+        store = JobStore(app.JOB_DB)
+        assert response.json().get('queued') is True, response.json()
+        assert not _deliver_rerequest(event, _rerequest(event)).json()['queued']
+        store.recover()
+        worker.process_job(store, store.claim())
+        worker.process_job(store, store.claim())
+        assert store.claim() is None
+    assert len(scans) == 1, response.json()
+    assert len(created) == 1
+    assert len(completed) == 1 and completed[0][2:4] == (988, 'success')
+
+
+@pytest.mark.parametrize('event', ['check_run', 'check_suite'])
+@pytest.mark.parametrize('signature,app_id,status', [('valid', 456, 200), (None, 123, 401), ('wrong', 123, 401)])
+def test_rerequest_ignores_other_apps_and_requires_signature(monkeypatch, event, signature, app_id, status):
+    import app
+    monkeypatch.setattr(app, 'APP_ID', '123')
+    monkeypatch.setattr(app, '_get_installation_token', lambda *a: pytest.fail('Must not start work'))
+    response = _deliver_rerequest(event, _rerequest(event, app_id), signature=signature)
+    assert response.status_code == status
+    if status == 200:
+        assert 'ignored' in response.json()
