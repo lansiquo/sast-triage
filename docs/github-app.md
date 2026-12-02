@@ -23,6 +23,26 @@ Register your own GitHub App with **pull request** events and these permissions:
 
 A real webhook creates real Check Runs, so use a test repository.
 
+## Re-running a check
+
+Click **Re-run** on the App's check after a temporary failure, including the rate-limit message
+that asks you to re-run later. The App accepts `check_run.rerequested` and
+`check_suite.rerequested` for its own App ID; a single-check event must also match `PRSEC_CHECK_NAME`.
+Keep the existing `GITHUB_APP_ID` set in the listener as well as the worker so it can identify its checks.
+GitHub automatically subscribes Apps with Checks write permission to both events; see
+[GitHub's event documentation](https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run).
+No additional permission or subscription is needed.
+
+The requested head commit is resolved to its current open pull requests, including fork pull requests,
+then passed through the normal scan pipeline with a new Check Run for each PR context. A closed or
+superseded head with no matching open PR is an error, not a clean result. A lookup failure returns an
+error in local mode or uses the existing worker retry/failure handling in durable mode. Existing
+signature, repository and installation checks, scan limits and rate-limit handling still apply.
+
+In durable mode the listener only queues identifiers; GitHub lookups and scanning stay in the worker.
+Redelivering the same re-request does not duplicate its job. A new Re-run request creates fresh work
+even after an earlier scan completed. Local mode uses the existing bounded background scanner.
+
 ## Severity floor
 
 `PRSEC_SEMGREP_MIN_SEVERITY` sets a severity floor. Findings below it are dropped right after the scan,

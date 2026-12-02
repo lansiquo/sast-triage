@@ -109,7 +109,7 @@ class JobStore:
                 try:
                     payload = json.loads(row['payload'])
                     if not isinstance(payload, dict): raise ValueError()
-                    if payload.get('kind') != 'base_push' and not re.fullmatch('[0-9a-f]{40}', payload.get('base_sha', '')):
+                    if payload.get('kind') not in {'base_push', 'check_rerequest'} and not re.fullmatch('[0-9a-f]{40}', payload.get('base_sha', '')):
                         reason = 'legacy_base_context_missing'
                 except (ValueError, TypeError):
                     reason = 'malformed_job_payload'
