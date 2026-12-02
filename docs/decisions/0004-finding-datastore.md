@@ -32,7 +32,7 @@ Robin's decision, quoted: "sast-triage F-3.5 datastore: SQLite on the one host n
 
 ## Stable finding identity
 
-Two findings are the same finding when they are in the same repository and these five fields are equal. Every field is one the code already computes; the functions are named for each statement.
+Two findings are the same finding when they are in the same repository and these five fields are equal. The first four are fields the code already computes, and the functions are named for each statement; the store adds the occurrence.
 
 | Field | Where it comes from |
 |---|---|
@@ -40,9 +40,9 @@ Two findings are the same finding when they are in the same repository and these
 | `tool` | Imported report: the run's `tool.driver.name`, set in `analyzers/sarif_import.py`, `_read_run()`. sast-triage's own Semgrep scan sets no `tool`, so it is `None` (`analyzers/triage.py`, `baseline_counts()` and `triage()` read it with `f.get("tool")`). |
 | `rule_id` | Semgrep scan: Semgrep's `check_id` (`analyzers/semgrep_runner.py`). Imported report: the result's `ruleId`, or `rule.id` when `ruleId` is absent; the two may not differ (`analyzers/sarif_import.py`, `_read_result()`). |
 | `fingerprint` | sast-triage's own fingerprint, from `analyzers/semgrep_runner.py`, `add_fingerprints()`: the first 16 hex characters of the SHA-256 of the lines the finding covers (`start_line` to `end_line`), with all runs of whitespace collapsed to one space. |
-| occurrence | When one file has the same `tool`, `rule_id` and `fingerprint` more than once, each is a separate finding. `analyzers/triage.py`, `baseline_counts()` counts them with a `Counter`, and `triage()` matches them one to one, in file and line order. |
+| occurrence | When one file has more than one finding with the same `tool`, `rule_id` and `fingerprint`, each is a separate finding, numbered in line order. The code computes no such number: the store adds it. Labelling tells such repeats apart by line instead, as the next paragraph says. |
 
-This is the key that `analyzers/triage.py` already uses to recognise a base finding in the head: `baseline_counts()` and `triage()` key on (`tool`, `rule_id`, `fingerprint`, line), per path. The stored identity keeps the first four parts of that key and drops the line, for the reason under "A moved line".
+Labelling a pull request uses a stricter key that includes the line. In `analyzers/triage.py`, `baseline_counts()` counts each base finding under (`tool`, `rule_id`, `fingerprint`, `start_line`), per path, and `triage()` looks a head finding up under (`tool`, `rule_id`, `fingerprint`, the base line that `ChangedLines.base_line()` maps its `start_line` to). The stored identity keeps `path`, `tool`, `rule_id` and `fingerprint` and drops the line, for the reason under "A moved line".
 
 The repository is not a field the triage code computes: every path is relative to one checkout. The store adds it, so that the same path in two repositories is never the same finding.
 
@@ -50,7 +50,7 @@ The repository is not a field the triage code computes: every path is relative t
 
 A finding whose lines moved, with their text unchanged apart from whitespace, keeps its identity. `add_fingerprints()` hashes the covered text only, not the line numbers, and its docstring says so: "The fingerprint ignores line numbers and whitespace, so the same finding is recognised in another version of the file even after it has moved."
 
-Labelling a pull request is stricter than identity. In `analyzers/triage.py`, `triage()`, a finding on unchanged lines is pre-existing only if the base has the same `tool`, `rule_id` and `fingerprint` on the line the diff says it came from (`ChangedLines.base_line()`). So a finding that the change copied to another unchanged line is still labelled new, even though it has the identity of the base finding. This record does not change that rule.
+Labelling a pull request is stricter than identity. In `analyzers/triage.py`, `triage()`, a finding on unchanged lines is pre-existing only if the base has the same `tool`, `rule_id` and `fingerprint` on the line the diff says it came from (`ChangedLines.base_line()`). So a finding with the same fingerprint on another line is labelled new, even though it has the identity of the base finding. For example, with the finding on base line 7 only, and the same finding on head lines 2 and 7, both unchanged, `triage()` labels line 2 new ("not in the base version") and line 7 pre-existing. This record does not change that rule.
 
 A finding whose covered text changed, apart from whitespace, gets a new `fingerprint`, so it is a new identity. A finding on changed lines is labelled new in `triage()` whatever the base holds.
 
@@ -60,7 +60,7 @@ The message, title, severity, CWE, OWASP category, fix, confidence and likelihoo
 
 ### A renamed file
 
-`path` is part of identity, so a renamed file's findings have new identities. Within one labelling, `analyzers/triage.py`, `label()` maps each changed file to its path in the base (`previous`) and `baseline_counts()` maps base paths to head paths, so a rename does not make its findings new on the pull request. Carrying a stored finding across a rename is not decided here.
+`path` is part of identity, so a renamed file's findings have new identities. Labelling is different. In `analyzers/triage.py`, `label()` maps each changed file to its path in the base (`previous`), calls its `scan_base` argument for the findings of those base paths, calls `baseline_counts()` without `head_path`, so the counts stay keyed by base path, and then copies each base path's counts onto the head paths that came from it. So a renamed file's finding on an unchanged line stays pre-existing when its base line has the same `tool`, `rule_id` and `fingerprint`: with `old.py` renamed to `app.py`, a finding on line 7 of both is labelled pre-existing. Carrying a stored finding across a rename is not decided here.
 
 ### A finding without a fingerprint
 
