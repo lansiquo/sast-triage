@@ -701,7 +701,8 @@ def test_malformed_stored_values_refuse_every_command(tmp_path, clock, capsys, m
     assert main(root, store, *arguments) == 2
     output = capsys.readouterr()
     assert output.out == '' and 'Traceback' not in output.err
-    assert len(output.err.splitlines()) == 1 and 'cannot use this store' in output.err
+    assert len(output.err.splitlines()) == 1
+    assert output.err.endswith('cannot use this store: unreadable stored data\n')
     assert store.read_bytes() == before
     assert not summary.exists() and not sarif.exists()
 
