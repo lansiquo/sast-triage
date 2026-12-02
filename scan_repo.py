@@ -25,8 +25,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from analyzers.finding_store import (StoreError, accept_risk, adopt_baseline, decisions, open_findings,
-                                     record_run)
+from analyzers.finding_store import StoreError, accept_risk, adopt_baseline, open_findings, record_run
 from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, _severity_floor,
                                       add_fingerprints, ascii_name, is_utf8_name, run_semgrep, summarize_findings,
                                       to_github_annotations)
@@ -953,13 +952,12 @@ def stored(args, result):
 
     Only a full scan is a complete run, which can mark a finding it no longer sees fixed: a --base scan reads only the
     changed files, and sast-triage can't tell whether an imported report covered the whole repository.
-    Then the store's decisions relabel the findings (decided()).
+    In the same transaction, the store's decisions are read; decided() relabels the findings with them.
     """
     scope, complete = store_scope(args), not (args.base or args.import_sarif)
     try:
         summary = record_run(args.store, args.repository, scope, complete, result['findings'],
-                             [path for path, _ in result['left_out']])
-        baseline, decided_findings = decisions(args.store, args.repository, scope, complete, result['findings'])
+                             [path for path, _ in result['left_out']], decide=True)
     except StoreError as error:
         print(f'error: cannot record the run in the store {log_safe(args.store)}, no result issued. '
               f'{log_safe(str(error))}', file=sys.stderr)
@@ -971,7 +969,7 @@ def stored(args, result):
               f"{summary['reintroduced']} reintroduced, {summary['fixed']} fixed"
               + (f", {summary['unidentified']} without a fingerprint not stored" if summary['unidentified'] else '')
               + '.', file=sys.stderr)
-    decided(result, baseline, decided_findings)
+    decided(result, *summary['decisions'])
     return None
 
 

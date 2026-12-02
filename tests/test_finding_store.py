@@ -708,6 +708,12 @@ def test_an_accepted_risk_is_not_overdue_an_unknown_priority_gets_the_shortest_d
     assert [(f['path'], f['due_at'], f['overdue'], f['accepted_risk_until']) for f in listed] == [
         ('app.py', '2026-12-08T00:00:00Z', False, '2026-12-31T00:00:00Z'),
         ('odd.py', '2026-12-08T00:00:00Z', True, None)]
+    # A reintroduced finding keeps its first-seen time, so its age counts from then.
+    record_run(store, 'acme/web', SCOPE, True, [finding(), finding('odd.py', priority='P9'), finding('gone.py')],
+               now=DAY[2])
+    assert [(f['path'], f['first_seen_at'], f['age_days'], f['overdue'])
+            for f in open_findings(store, 'acme/web', now=DAY[0] + timedelta(days=8)) if f['path'] == 'gone.py'] == [
+        ('gone.py', '2026-12-01T00:00:00Z', 8, True)]
 
 
 def test_the_deadline_table_in_docs_is_the_one_the_code_uses():
@@ -765,3 +771,5 @@ def test_a_store_written_by_schema_version_1_code_migrates_forward(tmp_path):
     assert [d for _, d in decisions(str(store), 'acme/web', SCOPE, True, [lib], now=DAY[4])[1]] == [
         {'accepted_risk': {'actor': 'alice', 'reason': 'reason', 'accepted_at': '2026-12-03T00:00:00Z',
                            'expires_at': '2026-12-09T00:00:00Z'}, 'baseline_run': 3}]
+    # An incomplete run (a --base scan or an imported report) gets no baseline.
+    assert decisions(str(store), 'acme/web', SCOPE, False, [lib], now=DAY[4])[0] is None

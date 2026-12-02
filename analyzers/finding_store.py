@@ -143,13 +143,14 @@ def shielded(path: str, kept: Iterable[str]) -> bool:
 
 
 def record_run(store: str, repository: str, scope: str, complete: bool, findings: List[Dict[str, Any]],
-               left_out: Iterable[str] = (), now: Optional[datetime] = None) -> Dict[str, Any]:
+               left_out: Iterable[str] = (), now: Optional[datetime] = None, decide: bool = False) -> Dict[str, Any]:
     """Record one run's findings in the SQLite file `store`, creating and migrating it as needed.
 
     `scope` names what the run covers; `complete` is True only for a run that covered the whole scope
     (a full scan that issued a result). `left_out` lists the files and folders the run did not read.
     A run with the same findings and values as the scope's latest run is a replay and changes nothing.
     Returns counts: run (its id, or None for a replay), new, seen, fixed, reintroduced, unidentified.
+    decide=True also returns `decisions`, what decisions() returns, read in the same transaction.
     Raises StoreError, having written nothing, when the store can't be used.
     """
     keyed, unidentified = identify(findings)
@@ -160,7 +161,10 @@ def record_run(store: str, repository: str, scope: str, complete: bool, findings
            'key': run_key, 'unidentified': sum(1 for f in findings if not f.get('fingerprint')),
            'stamp': stamp(now or utc_now())}
     with _transaction(store, run['stamp'], create=True) as db:
-        return _record(db, run)
+        summary = _record(db, run)
+        if decide:
+            summary['decisions'] = _decide(db, repository, scope, complete, findings, run['stamp'])
+        return summary
 
 
 @contextmanager
@@ -349,20 +353,24 @@ def decisions(store: str, repository: str, scope: str, complete: bool, findings:
     finding could otherwise take its number. Raises StoreError when the store can't be used.
     """
     when = stamp(now or utc_now())
-    keyed, risks, decided = identify(findings)[0], {}, []
     with _transaction(store, when) as db:
-        baseline = db.execute('SELECT run_id FROM baselines WHERE repository = ? AND scope = ? ORDER BY id DESC '
-                              'LIMIT 1', (repository, scope)).fetchone() if complete else None
-        for key, f in keyed:
-            row = db.execute('SELECT id FROM findings WHERE repository = ? AND path = ? AND tool = ? AND rule_id = ? '
-                             'AND fingerprint = ? AND occurrence = ?', (repository, *key)).fetchone()
-            risk = row and db.execute(
-                'SELECT actor, reason, accepted_at, expires_at FROM accepted_risks WHERE finding_id = ? AND scope = ? '
-                'AND expires_at > ? ORDER BY expires_at DESC, id DESC LIMIT 1', (row[0], scope, when)).fetchone()
-            risks[key] = dict(zip(('actor', 'reason', 'accepted_at', 'expires_at'), risk)) if risk else None
-            in_baseline = row and baseline and db.execute(
-                'SELECT 1 FROM run_findings WHERE run_id = ? AND finding_id = ?', (baseline[0], row[0])).fetchone()
-            decided.append((key, f, {'baseline_run': baseline[0]} if in_baseline else {}))
+        return _decide(db, repository, scope, complete, findings, when)
+
+
+def _decide(db, repository, scope, complete, findings, when):
+    keyed, risks, decided = identify(findings)[0], {}, []
+    baseline = db.execute('SELECT run_id FROM baselines WHERE repository = ? AND scope = ? ORDER BY id DESC '
+                          'LIMIT 1', (repository, scope)).fetchone() if complete else None
+    for key, f in keyed:
+        row = db.execute('SELECT id FROM findings WHERE repository = ? AND path = ? AND tool = ? AND rule_id = ? '
+                         'AND fingerprint = ? AND occurrence = ?', (repository, *key)).fetchone()
+        risk = row and db.execute(
+            'SELECT actor, reason, accepted_at, expires_at FROM accepted_risks WHERE finding_id = ? AND scope = ? '
+            'AND expires_at > ? ORDER BY expires_at DESC, id DESC LIMIT 1', (row[0], scope, when)).fetchone()
+        risks[key] = dict(zip(('actor', 'reason', 'accepted_at', 'expires_at'), risk)) if risk else None
+        in_baseline = row and baseline and db.execute(
+            'SELECT 1 FROM run_findings WHERE run_id = ? AND finding_id = ?', (baseline[0], row[0])).fetchone()
+        decided.append((key, f, {'baseline_run': baseline[0]} if in_baseline else {}))
     unaccepted = {key[:4] for key, risk in risks.items() if risk is None}
     for key, _, decision in decided:
         if key[:4] not in unaccepted:
