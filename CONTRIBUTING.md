@@ -51,7 +51,6 @@
 - A case that outruns its 10 seconds fails with its seed, whether it loops in Python or backtracks in a regular expression.
 - The gate-bypass property starts from inputs that fail the gate and requires that no generated mutation exits 0 unless it removes the finding itself, by a rule written in the test. The test file shows that the property fails against stand-ins that let a bypass through.
 - The inventory test searches every module outside `tests/` and `deploy/` for functions that read git output, scanner output, a report, stored values or source bytes. Add a new reader to `COVERED` (and to a driver) or to `EXCLUDED` with its reason, or that test fails and names it.
-- A defect these tests find in a parser is a separate fix, reported through `SECURITY.md`, not a change to the test.
 
 ##### Layout
 
