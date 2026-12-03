@@ -34,6 +34,8 @@ First, in weeks, not months: Step 2, the biggest credibility jump; Step 3, the d
 
 F-4.6 comes next: it must merge before any release that includes Step 4's accepted risks (F-4.3).
 
+F-5.6 and then F-5.7 are built next, before any new feature and before Step 9: they add property and fuzz tests for every parser of untrusted input and change no behavior. Their IDs are in Step 5 only because it is the lowest step with planned items; Step 9 follows them, then the rest of Step 5.
+
 Step 9 is the one exception to step-number order: it is built after Step 4 and before Step 5, because clearer findings, preserved evidence and readable scan completion help a developer on one repository without a hosted service. Its number is higher only because item IDs are never renumbered. Steps 5–8 follow Step 9. Step 10 is last: two separate experiments, each started only after Step 8.
 
 ## Step 1: Quick wins (no owner decisions)
@@ -187,6 +189,40 @@ Done when: two tenants run fully isolated, each with its own enforced gate polic
 | F-5.3 | Route App jobs by approved installation and repository | M | planned | Needs owner | Each token is narrowed to its job's one repository; unknown pairs enqueue nothing. |
 | F-5.4 | Load centrally governed team gate policy | M | planned | Needs owner | Missing or invalid policy fails closed; repository-authored policy cannot override it. |
 | F-5.5 | Define and enforce the tenant role boundary | M | planned | Needs owner | Missing identity, unknown roles and tenant mismatch are denied, state unchanged. |
+
+### F-5.6 Property and fuzz tests for the command line's parsers of untrusted input
+
+- Status: planned
+- Owner: Needs owner (decided)
+- Why: The command-line scan reads four kinds of input its user did not write, and each has hand-written test cases only, none drawn from a generator: a supplied SARIF report (`load_report` in `analyzers/sarif_import.py`, line 73); git's output for a `--base` value and for the file listing (`changes_since` and `source_files` in `scan_repo.py`, lines 183 and 359, and the patch parser `added_lines` in `analyzers/triage.py`, line 52); the scanner's JSON (`_parse_json_or_raise` and `_validate_results` in `analyzers/semgrep_runner.py`, lines 536 and 544); and the findings store's stored values (`_read_store` in `analyzers/finding_store.py`, line 296).
+- Acceptance:
+  - The new tests run with `python -m pytest` and the existing requirements. Their generators use only the standard library's `random.Random` with a fixed seed written in the test file. No file that declares or locks a dependency changes, and no workflow changes.
+  - Every generated case can be replayed: a failing assertion's message contains the seed and the case number, and a test shows that one seed produces the same cases twice.
+  - For each of the four inputs, at least 200 generated cases per run in each of these classes: malformed (truncated, invalid UTF-8, broken syntax); wrong type (each field in turn replaced by every other JSON or SQLite type); deeply nested (below, at and above the parser's nesting limit, where it has one); lookalike (keys and values that differ from a valid one only by case, surrounding whitespace, duplicated keys, or invisible, bidirectional or lookalike Unicode characters). Oversize cases cover each size or count limit the parser declares at just under, at and just over the limit.
+  - No case crashes: through `scan_repo.py` every case ends with exit status 0, 1 or 2 (README.md, "Exit codes") and no Python traceback on stderr; called directly, a parser returns a value or raises only its own error (`SarifImportError`, `DiffError`, `SemgrepInvocationError`, `StoreError`).
+  - No case hangs: every case finishes within 10 seconds, and the tests enforce it so that a hang fails the test with its seed instead of blocking the run (for example a subprocess with a timeout).
+  - Refusals stay fail closed: a SARIF report, scanner output or stored value the parser refuses gives exit status 2 with no result, never 0; a patch that does not parse leaves every finding in that file new.
+  - Gate-bypass property: starting from inputs for which the gate fails (exit status 1, a new P1), no generated mutation gives exit status 0 unless the mutation removes the finding itself; every other mutation ends with exit status 1 or 2. The test generates each of these mutation classes for each input that has such a field: rule and result ids; paths; indexes and line numbers; levels or severities; value types; unknown enum strings; invisible and lookalike characters.
+  - "Removes the finding itself" is decided by a rule written in the test, never by the observed exit status: the mutated input is still valid and states, in values the parser documents as supported, no finding or a finding that is not a new P1.
+  - The property is shown to detect a bypass: run against a test-only stand-in that ignores a result with an unknown level, it fails.
+  - CONTRIBUTING.md says how to rerun one failing case from its seed and case number.
+- Out of scope: any change to a parser, limit, exit code or the gate (a defect these tests find is a separate fix, handled under SECURITY.md, and this item merges with every test passing); a new dependency or a coverage-guided fuzzer; workflow changes; the GitHub App's inputs (F-5.7); rule files.
+- Touches: tests/test_parser_fuzz.py (new), tests/conftest.py, CONTRIBUTING.md
+- Size: L
+
+### F-5.7 Property and fuzz tests for the GitHub App's parsers of untrusted input
+
+- Status: planned
+- Owner: Needs owner (decided)
+- Why: The App reads three more kinds of input it did not write, also with hand-written test cases only: the webhook body and the job fields taken from it (`webhook` in `app.py`, line 670, and `pr_job` in `job_payload.py`, line 27); GitHub's answer for a file's contents (`_file_contents` in `app.py`, line 328); and a stored job payload (`json.loads` in `job_store.py`, lines 110 and 141).
+- Acceptance:
+  - The generators, seed, replay message, input classes and case counts are those of F-5.6, reused and not copied; no file that declares or locks a dependency changes, no workflow changes, and every test runs without a network, with GitHub mocked as in `tests/test_webhook_integration.py`.
+  - No case crashes or hangs: a generated webhook body gets an HTTP status the handler chooses, never an unhandled exception or status 500; a generated contents answer or stored payload is used or refused without an unhandled exception; every case finishes within 10 seconds, enforced as in F-5.6.
+  - A refused webhook body enqueues no job and creates no Check Run; a body over the webhook size limit (`MAX_WEBHOOK_BYTES` in `app.py`) gets status 413.
+  - Gate-bypass property: starting from a mocked pull request whose scan ends in a failing Check Run conclusion, no generated mutation of the webhook body, the mocked GitHub answers or the stored job payload produces a passing conclusion for that head commit, unless the mutation removes the finding itself (decided by a rule in the test, as in F-5.6). Allowed outcomes are the failing conclusion, a conclusion that reports an error, or no Check Run. Mutation classes: repository, owner and installation ids; commit SHAs and branch names; paths; sizes and indexes; value types; unknown event, action and encoding strings; invisible and lookalike characters.
+- Out of scope: any change to `app.py`, `worker.py`, `job_payload.py` or `job_store.py` (a defect these tests find is a separate fix, handled under SECURITY.md, and this item merges with every test passing); webhook signature checking; App permissions, token scope and deployment files; a new dependency; workflow changes.
+- Touches: tests/test_parser_fuzz.py, tests/test_app_parser_fuzz.py (new)
+- Size: M
 
 ## Step 6: Surfaces: API, dashboard, integrations
 
