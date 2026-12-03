@@ -190,7 +190,7 @@ Done when: two tenants run fully isolated, each with its own enforced gate polic
 
 ### F-5.6 Property and fuzz tests for the command line's parsers of untrusted input
 
-- Status: planned
+- Status: done
 - Owner: Needs owner (decided)
 - Why: The command-line scan reads input its user did not write, of at least these five kinds, through at least these functions (the list is a starting point; the inventory in the first acceptance condition decides what is covered): a supplied SARIF report (`read_report` in `scan_repo.py`, line 878, and `load_report` in `analyzers/sarif_import.py`, line 73); git's output for a `--base` value, for base versions of files and for the file listing, file names included (`git`, `changes_since`, `stage_base` and `source_files` in `scan_repo.py`, lines 144, 183, 279 and 359, and the patch parser `added_lines` in `analyzers/triage.py`, line 52); the scanner's output (`_bounded_container_run`, `_parse_json_or_raise`, `_validate_results` and `_normalize_results` in `analyzers/semgrep_runner.py`, lines 382, 536, 544 and 565, and the reading of the output's envelope and of the scanned-path coverage in `run_semgrep`, line 105, at lines 249 to 261); the findings store's file and stored values (`_check` and `_read_store` in `analyzers/finding_store.py`, lines 246 and 296); and the scanned source files' bytes where a finding's fingerprint is computed (`add_fingerprints` in `analyzers/semgrep_runner.py`, line 29, which decodes the bytes, selects the finding's lines, normalizes whitespace and hashes the result). Existing coverage includes generated cases (`stored_corruptions` in `tests/test_finding_store.py`, line 661, used at line 728; `os.urandom` at line 203).
 - Acceptance:
