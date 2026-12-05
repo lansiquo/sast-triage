@@ -58,7 +58,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # the base branch's history, which the pull request scan compares with
       - name: Scan the code with sast-triage
-        uses: lansiquo/sast-triage@87fede70bba02341afed8c6a6688f50dd1c622b4 # v2.6.0
+        uses: lansiquo/sast-triage@42d22ab42ae6aac9daf78fa1a4b1c1060507e175 # v2.6.5
 
   # Builds the package offline and installs it. The build needs setuptools 77.0.3 or later, which
   # requirements.txt does not install, so this job installs it.
