@@ -42,6 +42,16 @@
   a fresh virtual environment, and checks that `sast-triage`, run from outside the checkout, scans
   `tests/fixtures/project` with exit status 1 and prints what `python scan_repo.py` prints.
 
+##### Fuzz tests
+
+`tests/test_parser_fuzz.py` runs in `make test`. It feeds seeded generated inputs to the command line's readers of input its user did not write: a supplied SARIF report, git's output, the scanner's output, the findings store, and the bytes of the scanned source files. It uses only the standard library's `random.Random` and needs no network.
+
+- Each kind and class has at least 200 generated cases per run.
+- A failing case names its seed and number, as `seed=<seed> case=<N> [<label>]`. Replay it alone with `FUZZ_SEED=<seed> FUZZ_CASE=<N> python -m pytest tests/test_parser_fuzz.py -k <test name>`. `FUZZ_SEED=<number>` alone runs other cases. The default seed is `SEED` in the file.
+- A case that outruns its 10 seconds fails with its seed, whether it loops in Python or backtracks in a regular expression.
+- The gate-bypass property starts from inputs that fail the gate and requires that no generated mutation exits 0 unless it removes the finding itself, by a rule written in the test. The test file shows that the property fails against stand-ins that let a bypass through.
+- The inventory test searches every module outside `tests/` and `deploy/` for functions that read git output, scanner output, a report, stored values or source bytes. Add a new reader to `COVERED` (and to a driver) or to `EXCLUDED` with its reason, or that test fails and names it.
+
 ##### Layout
 
 | Path | Contents |
