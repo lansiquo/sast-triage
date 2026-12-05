@@ -1,12 +1,15 @@
 """Full-repository scan CLI: real Semgrep on a small fixture tree that is written, scanned and never executed."""
 import errno
+import inspect
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1408,8 +1411,8 @@ def test_action_sarif_path_that_cannot_be_written_exits_two_with_no_partial_arti
 # --markdown and --sarif are written as one result: when either destination can't be written, the scan stops with
 # exit status 2 and neither file is created or changed. [W-sast-triage-17] [W-sast-triage-36]
 
-OUTPUT_ERROR = {'markdown': 'error: could not write the Markdown file {}, no result issued.\n',
-                'sarif': 'error: could not write the SARIF file {}, no result issued.\n'}
+OUTPUT_ERROR = {'markdown': 'error: could not write the Markdown file {}: ',   # then why, on the same one line
+                'sarif': 'error: could not write the SARIF file {}: '}
 
 
 def unwritable(folder, kind, name):
@@ -1441,12 +1444,15 @@ def test_an_output_that_cannot_be_written_exits_two_and_neither_output_is_create
         captured = capsys.readouterr()
         assert captured.out == '', output                    # no report and no JSON
         assert captured.err.startswith(OUTPUT_ERROR[failing].format(target)), captured.err
+        assert len(captured.err.splitlines()) == 1, captured.err   # one line, a folder too
         assert tree(folder) == before, written               # no file created or changed, and no temporary
 
 
-def refuse_rename(source, destination):
+def refuse_rename(source, destination, replace=os.replace, **handles):
     """os.replace as for a SARIF destination that is a mount point, or another user's file in a sticky folder such as
-    /tmp: the temporary can be written beside it, but renaming it into place fails."""
+    /tmp: the temporary can be written beside it, but renaming it into place fails. Other files are renamed."""
+    if not str(destination).endswith('.sarif'):
+        return replace(source, destination, **handles)
     raise PermissionError(errno.EPERM, os.strerror(errno.EPERM), f'{source} -> {destination}')
 
 
@@ -1464,7 +1470,7 @@ def test_a_sarif_file_that_fails_only_when_renamed_into_place_leaves_no_new_mark
     assert tree(folder) == []                                # no Markdown file, no SARIF file and no temporary
 
 
-@pytest.mark.parametrize('name', ['out.md', 'link to out.md'])
+@pytest.mark.parametrize('name', ['out.md'])   # a link to out.md is refused before any work (CLASHES)
 def test_a_sarif_file_that_fails_only_when_renamed_into_place_leaves_an_existing_markdown_file_as_it_was(
         tmp_path, monkeypatch, capsys, name):
     root = project(tmp_path / 'project')
@@ -1483,7 +1489,7 @@ def test_a_sarif_file_that_fails_only_when_renamed_into_place_leaves_an_existing
         captured = capsys.readouterr()
         assert captured.out == '', output                    # no report and no JSON
         assert captured.err.startswith(OUTPUT_ERROR['sarif'].format(sarif)), captured.err
-        assert len(captured.err.splitlines()) == 2, captured.err      # the error and its reason, nothing else
+        assert len(captured.err.splitlines()) == 1, captured.err      # the error and its reason, on one line
         assert tree(folder) == before, output                # both files keep their bytes, and no temporary
         assert (folder / 'link to out.md').is_symlink() and (folder / 'out.md').stat().st_mode == mode
 
@@ -1501,7 +1507,7 @@ def test_an_existing_markdown_file_that_cannot_be_read_back_is_named_when_the_sa
         assert scan_repo.main([str(root), '--markdown', str(summary), '--sarif', str(sarif)]) == 2
         captured = capsys.readouterr()
         assert captured.out == '' and captured.err.startswith(OUTPUT_ERROR['sarif'].format(sarif)), captured.err
-        assert f'\nerror: the Markdown file {summary} could not be put back as it was.\n' in captured.err
+        assert f'\nerror: the Markdown file {summary} could not be put back as it was: ' in captured.err
         summary.chmod(0o600)
         assert summary.read_text().startswith('### sast-triage — Semgrep summary') and not sarif.exists()
     finally:
@@ -2600,3 +2606,480 @@ def test_hostile_reports_exit_2_with_no_result_and_no_traceback(tmp_path, capsys
     assert status == 2 and captured.out == '', name
     assert captured.err.startswith('error: ') and 'no result issued' in captured.err and 'Traceback' not in captured.err
     assert not out.exists() and not (tmp_path / 'out.md').exists()
+
+
+# Robustness of a run (W-sast-triage-IMPORT-ROBUST): --timeout covers all of a run's work, an output file can't be the
+# store or an input, every report is written whole or not at all, and git output that does not parse is refused.
+
+HUGE_END = 999_999_999_999_999   # the most digits a report's integer may have
+
+
+@pytest.mark.parametrize('base', [False, True])
+@pytest.mark.parametrize('start,because', [(1, 'changed lines'), (2, 'not in the base version')])
+def test_a_finding_whose_range_ends_at_a_15_digit_line_is_labelled_at_once(tmp_path, base, start, because):
+    root = changed_repository(tmp_path)   # app.js line 1 changed since main
+    head, base_report = tmp_path / 'head.sarif', tmp_path / 'base.sarif'
+    head.write_text(sarif(('js/eval', 'app.js', start, 'error')).replace(
+        f'"startLine": {start}}}', f'"startLine": {start}, "endLine": {HUGE_END}}}'))
+    base_report.write_text(sarif())
+    flags = ['--base', 'main', '--base-sarif', base_report] if base else []
+    result = subprocess.run([sys.executable, 'scan_repo.py', root, '--json', '--timeout', '30', '--import-sarif', head,
+                             *map(str, flags)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1, result.stderr
+    [found] = json.loads(result.stdout)['findings']
+    assert (found['end_line'], found['new'], found['priority']) == (HUGE_END, True, 'P1')
+    assert found['new_because'] == (because if base else 'changes unknown')
+
+
+def sleeping(real, seconds=5):
+    """A stand-in for `real` that first sleeps: a reader that takes longer than the run's --timeout."""
+    def stand_in(*args, **kwargs):
+        time.sleep(seconds)
+        return real(*args, **kwargs)
+    return stand_in
+
+
+@pytest.mark.parametrize('reader,flags', [
+    ('read_report', ['--import-sarif']), ('add_fingerprints', ['--import-sarif']),
+    ('changes_since', ['--import-sarif', '--base']), ('label', ['--import-sarif', '--base']),
+    ('source_files', []), ('changes_since', ['--base']), ('label', ['--base'])])
+def test_a_run_that_takes_longer_than_timeout_exits_2_with_one_line_and_writes_nothing(tmp_path, monkeypatch, capsys,
+                                                                                       reader, flags):
+    root = changed_repository(tmp_path)
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: [])
+    monkeypatch.setattr(scan_repo, reader, sleeping(getattr(scan_repo, reader)))
+    head, base_report = tmp_path / 'head.sarif', tmp_path / 'base.sarif'
+    head.write_text(sarif(('js/eval', 'app.js', 1, 'error'), ('js/eval', 'app.js', 3, 'error')))
+    base_report.write_text(sarif(('js/eval', 'app.js', 2, 'error')))
+    argv = [str(root), '--timeout', '1', '--markdown', str(tmp_path / 'out.md'), '--sarif', str(tmp_path / 'out.sarif'),
+            '--store', str(tmp_path / 'findings.db'), '--repository', 'acme/web']
+    argv += ['--import-sarif', str(head)] if '--import-sarif' in flags else []
+    argv += ['--base', 'main'] + (['--base-sarif', str(base_report)] if '--import-sarif' in flags else []) \
+        if '--base' in flags else []
+    started = time.monotonic()
+    assert scan_repo.main(argv) == 2
+    captured = capsys.readouterr()
+    assert time.monotonic() - started < 4
+    assert captured.out == '' and captured.err == 'error: the run took longer than --timeout 1 seconds, no result issued.\n'
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['base.sarif', 'head.sarif', 'project']
+
+
+def test_the_time_semgrep_takes_counts_against_its_own_limit_not_the_rest_of_the_run(tmp_path, monkeypatch, capsys):
+    root = changed_repository(tmp_path)
+    monkeypatch.setattr(scan_repo, 'run_semgrep', sleeping(lambda *a, **k: [], 2))
+    assert scan_repo.main([str(root), '--timeout', '1', '--base', 'main']) == 0
+    assert 'error' not in capsys.readouterr().err
+
+
+def name_status(listing):
+    """git as scan_repo runs it, except that `git diff --name-status` lists `listing`."""
+    real = scan_repo.git
+    def stand_in(root, *args, **options):
+        return listing if '--name-status' in args else real(root, *args, **options)
+    return stand_in
+
+
+MALFORMED_LISTINGS = {'cut off': b'M\0a', 'empty fields': b'\0\0app.js\0', 'an unknown status': b'-Infinity\0',
+                      'a NUL inside a name': b'M\0ap\0p.js\0', 'a rename with one path': b'R100\0app.js\0'}
+
+
+@pytest.mark.parametrize('name', MALFORMED_LISTINGS)
+@pytest.mark.parametrize('imports', [True, False])
+def test_a_change_listing_that_does_not_parse_is_refused_never_read_as_nothing_changed(tmp_path, monkeypatch, capsys,
+                                                                                         name, imports):
+    # With --import-sarif, app.js line 1, a new P1, changed since main; a scan finds new P1s in the changed files.
+    root = changed_repository(tmp_path) if imports else repository(tmp_path)
+    reports = dict(reports=[sarif(('js/eval', 'app.js', 1, 'error'))], base_reports=[sarif()])
+    def run():
+        return imported(root, '--base', 'main', **reports) if imports else scan_repo.main([str(root), '--base', 'main'])
+    assert run() == 1
+    capsys.readouterr()
+    monkeypatch.setattr(scan_repo, 'git', name_status(MALFORMED_LISTINGS[name]))
+    assert run() == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and 'Traceback' not in captured.err
+    assert captured.err.splitlines() == [   # one line
+        'error: cannot diff against main: git diff --name-status gave a malformed listing, no result issued.']
+
+
+@pytest.mark.parametrize('command,listing,error', [
+    ('--cached', b'app.js\0li', 'error: cannot list the project files: git ls-files gave a malformed listing, '
+                                'no result issued.'),
+    ('--exclude-standard', b'\0', 'error: cannot list the project files: git ls-files gave a malformed listing, '
+                                  'no result issued.'),
+    ('merge-base', '\n', 'error: cannot read the base versions from main: git merge-base did not give one commit, '
+                         'no result issued.')])
+def test_other_git_output_that_does_not_parse_is_refused(tmp_path, monkeypatch, capsys, command, listing, error):
+    root = changed_repository(tmp_path)
+    real = scan_repo.git
+    def stand_in(root, *args, **options):
+        return listing if command in args else real(root, *args, **options)
+    monkeypatch.setattr(scan_repo, 'git', stand_in)
+    if command == 'merge-base':   # read for the base version of app.js, whose finding on line 3 is on an unchanged line
+        status = imported(root, '--base', 'main', reports=[sarif(('js/eval', 'app.js', 3, 'error'))],
+                          base_reports=[sarif(('js/eval', 'app.js', 2, 'error'))])
+    else:
+        monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: [])
+        status = scan_repo.main([str(root)])
+    captured = capsys.readouterr()
+    assert status == 2 and captured.out == '' and captured.err == error + '\n', captured.err   # one line
+
+
+# Each refused destination, and what the one-line refusal says it is.
+CLASHES = {'the store': 'the --store file', 'a link to the store': 'a symbolic link',
+           'the store spelled relatively': 'the --store file', 'the --import-sarif report': 'an --import-sarif report',
+           'the --base-sarif report': 'a --base-sarif report', 'a file the report names': 'a file the run reads',
+           'a source file': 'a file the run reads', 'a file in .git': 'a file the run reads',
+           'both outputs one file': 'the --markdown file',
+           'a link to a file outside the tree': 'a symbolic link', 'a link to a workflow file': 'a symbolic link',
+           'a link to a source file': 'a symbolic link', 'a dangling link': 'a symbolic link',
+           'a link outside the tree to a workflow file': 'a symbolic link',
+           'a file in a linked folder in the tree': 'reached through a symbolic link in DIRECTORY',
+           'a hard link to a file the report names': 'a hard link', 'a hard link to a file in .git': 'a hard link',
+           'a hard link to a file a scan reads, with --base': 'a hard link',
+           'a hard link to a file a full scan reads': 'a hard link',
+           'a hard link to the store': 'the --store file', 'a hard link to a report': 'an --import-sarif report',
+           'standard output': 'not a regular file', 'a named pipe': 'not a regular file'}
+
+
+@pytest.mark.parametrize('flag', ['--markdown', '--sarif'])
+@pytest.mark.parametrize('case', CLASHES)
+def test_an_output_that_is_a_link_or_a_file_the_run_reads_or_writes_is_refused_before_any_work(tmp_path, monkeypatch,
+                                                                                               capsys, case, flag):
+    root = changed_repository(tmp_path)
+    (root / 'notes.txt').write_text('reviewed\n')
+    (root / '.github' / 'workflows').mkdir(parents=True)
+    (root / '.github' / 'workflows' / 'ci.yml').write_text('on: push\n')
+    (tmp_path / 'victim').write_text('outside the tree\n')
+    store, head, base_report = tmp_path / 'findings.db', tmp_path / 'head.sarif', tmp_path / 'base.sarif'
+    head.write_text(sarif(('js/eval', 'app.js', 1, 'error'), ('note/r', 'notes.txt', 1, 'note')))
+    base_report.write_text(sarif())
+    command = [str(root), '--store', str(store), '--repository', 'acme/web', '--import-sarif', str(head),
+               '--base', 'main', '--base-sarif', str(base_report)]
+    assert scan_repo.main(command) == 1   # creates the store
+    capsys.readouterr()
+    links = {'link.db': store, 'project/results.out': tmp_path / 'victim', 'project/wf.out': '.github/workflows/ci.yml',
+             'project/src.out': 'lib.js', 'project/dangling.out': tmp_path / 'nowhere',
+             'outside.out': root / '.github' / 'workflows' / 'ci.yml', 'project/reports': '.github/workflows'}
+    for name, target in links.items():
+        (tmp_path / name).symlink_to(target)
+    for name, target in {'app.hard': root / 'app.js', 'lib.hard': root / 'lib.js', 'head.hard': root / '.git' / 'HEAD', 'store.hard': store,
+                         'report.hard': head}.items():
+        os.link(target, tmp_path / name)
+    os.mkfifo(tmp_path / 'pipe')
+    monkeypatch.chdir(root)
+    output = {'the store': store, 'a link to the store': tmp_path / 'link.db',
+              'the store spelled relatively': './x/../../findings.db', 'the --import-sarif report': head,
+              'the --base-sarif report': base_report, 'a file the report names': root / 'notes.txt',
+              'a source file': root / 'lib.js', 'a file in .git': '.git/HEAD', 'both outputs one file': tmp_path / 'out',
+              'a link to a file outside the tree': root / 'results.out', 'a link to a workflow file': root / 'wf.out',
+              'a link to a source file': root / 'src.out', 'a dangling link': root / 'dangling.out',
+              'a link outside the tree to a workflow file': tmp_path / 'outside.out',
+              'a file in a linked folder in the tree': root / 'reports' / 'ci.yml',
+              'a hard link to a file the report names': tmp_path / 'app.hard',
+              'a hard link to a file in .git': tmp_path / 'head.hard', 'a hard link to the store': tmp_path / 'store.hard',
+              'a hard link to a file a scan reads, with --base': tmp_path / 'app.hard',
+              'a hard link to a file a full scan reads': tmp_path / 'lib.hard',
+              'a hard link to a report': tmp_path / 'report.hard', 'standard output': '/dev/stdout',
+              'a named pipe': tmp_path / 'pipe'}[case]
+    other = {'--markdown': '--sarif', '--sarif': '--markdown'}[flag]
+    first = [other, str(tmp_path / 'out')] if case == 'both outputs one file' else []
+    files = [store, head, base_report, tmp_path / 'victim', *(root / name for name in (
+        'notes.txt', 'lib.js', 'app.js', '.git/HEAD', '.github/workflows/ci.yml'))]
+    before = {path: (path.read_bytes(), path.stat().st_mode) for path in files}
+    if 'scan reads' in case:   # a scan, not an import: the files it reads are the ones it scans
+        command = [str(root), '--store', str(store), '--repository', 'acme/web'] + (['--base', 'main'] if 'base' in case
+                                                                                   else [])
+    reads = []
+    monkeypatch.setattr(scan_repo, 'read_report', lambda path, real=scan_repo.read_report: reads.append(path) or real(path))
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: reads.append('semgrep') or [])
+    assert scan_repo.main([*command, *first, flag, str(output)]) == 2
+    captured = capsys.readouterr()
+    if case == 'both outputs one file':   # the --sarif output is checked after the --markdown one, and refused
+        flag = '--sarif'
+    assert captured.out == '' and len(captured.err.splitlines()) == 1, captured.err   # one line
+    assert captured.err.startswith(f'error: {flag} {Path(output)} is ') and captured.err.endswith(', no result issued.\n')
+    assert CLASHES[case] in captured.err, captured.err
+    assert {path: (path.read_bytes(), path.stat().st_mode) for path in files} == before   # every file as it was
+    assert not (tmp_path / 'out').exists() and not (tmp_path / 'nowhere').exists()   # nothing created, through a link either
+    assert all((tmp_path / name).is_symlink() for name in links)                   # and every link left a link
+    assert reads == ([] if case != 'a file the report names' else [head, base_report])   # refused before any work
+
+
+@pytest.mark.parametrize('case', ['a link to the store', 'a dangling link', 'a linked journal', 'a hard link in the tree'])
+def test_a_store_that_is_a_link_or_has_another_name_in_the_tree_is_refused_before_it_is_opened(tmp_path, capsys, case):
+    root = changed_repository(tmp_path)
+    store, head = tmp_path / 'findings.db', tmp_path / 'head.sarif'
+    head.write_text(sarif(('js/eval', 'app.js', 1, 'error')))
+    command = [str(root), '--repository', 'acme/web', '--import-sarif', str(head)]
+    assert scan_repo.main([*command, '--store', str(store)]) == 1
+    capsys.readouterr()
+    used = {'a link to the store': tmp_path / 'link.db', 'a dangling link': tmp_path / 'dangling.db',
+            'a linked journal': store, 'a hard link in the tree': store}[case]
+    (tmp_path / 'link.db').symlink_to(store)
+    (tmp_path / 'dangling.db').symlink_to(tmp_path / 'nowhere.db')
+    if case == 'a linked journal':
+        (tmp_path / 'findings.db-journal').symlink_to(tmp_path / 'victim')
+    if case == 'a hard link in the tree':
+        os.link(store, root / 'kept.db')
+    before = store.read_bytes()
+    for argv in ([*command, '--store', str(used)], [str(root), '--store', str(used), '--repository', 'acme/web',
+                                                    '--list-findings']):
+        assert scan_repo.main(argv) == 2
+        captured = capsys.readouterr()
+        assert captured.out == '' and captured.err.startswith(f'error: --store {used} is '), captured.err
+        assert len(captured.err.splitlines()) == 1, captured.err
+    assert store.read_bytes() == before and not (tmp_path / 'nowhere.db').exists()
+    assert not (tmp_path / 'victim').exists()
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith('findings')) == (
+        ['findings.db', 'findings.db-journal'] if case == 'a linked journal' else ['findings.db'])
+
+
+# A folder or link swapped into an output's path after the check, while the run works (here a stand-in for Semgrep
+# does it), never redirects a write: each output's folder is held open from the check, and checked again through that
+# handle just before the rename. The run refuses with one line and writes nothing, and the canary file the swap leads
+# to keeps its bytes. The store, which SQLite opens by its path, gets the same check just before it is opened.
+SWAPS = ['the parent folder, for a link', 'the final name, for a link', 'an earlier folder, for a link',
+         'the parent folder, for another folder']
+
+
+def swap(case, out, canary):
+    """Swap part of the path out/a/sub/report so that it leads to a canary file named report."""
+    if case == 'the final name, for a link':
+        (out / 'a' / 'sub' / 'report').symlink_to(canary / 'report')
+    elif case == 'an earlier folder, for a link':   # out/a/sub/report is then canary/sub/report
+        (out / 'a').rename(out / 'moved')
+        (out / 'a').symlink_to(canary)
+    else:
+        (out / 'a' / 'sub').rename(out / 'a' / 'moved')
+        if case == 'the parent folder, for a link':
+            (out / 'a' / 'sub').symlink_to(canary)
+        else:   # a real folder, holding a canary: no link anywhere, but not the folder that was checked
+            (canary / 'other').rename(out / 'a' / 'sub')
+
+
+def canaries(tmp_path):
+    out, canary = tmp_path / 'out', tmp_path / 'canary'
+    (out / 'a' / 'sub').mkdir(parents=True)
+    for folder in (canary, canary / 'sub', canary / 'other'):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'report').write_bytes(b'PCANARY\n')
+    return out, canary
+
+
+@pytest.mark.parametrize('flag', ['--markdown', '--sarif', '--store'])
+@pytest.mark.parametrize('case', SWAPS)
+def test_a_path_swapped_after_the_check_never_redirects_a_write(tmp_path, monkeypatch, capsys, case, flag):
+    root = changed_repository(tmp_path)
+    out, canary = canaries(tmp_path)
+    destination = out / 'a' / 'sub' / 'report'
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: swap(case, out, canary) or [])
+    store = ['--repository', 'acme/web'] if flag == '--store' else []
+    assert scan_repo.main([str(root), flag, str(destination), *store]) == 2
+    captured = capsys.readouterr()
+    why = 'not a regular file' if case == 'the final name, for a link' else 'in a folder that changed during the run'
+    assert captured.out == '' and captured.err == f'error: {flag} {destination} is {why}, no result issued.\n'
+    assert [entry for entry in tree(canary) if not entry[1]] == [   # every canary file, as it was
+        (name, False, b'PCANARY\n') for name in ('other/report', 'report', 'sub/report')
+        if case != 'the parent folder, for another folder' or name != 'other/report']
+    assert [path for path in out.rglob('*') if path.is_file() and not path.is_symlink()] == (
+        [out / 'a' / 'sub' / 'report'] if case == 'the parent folder, for another folder' else [])   # that canary
+
+
+@pytest.mark.parametrize('flag', ['--markdown', '--sarif'])
+def test_a_folder_swapped_for_a_link_after_the_last_check_still_gets_the_write_in_the_folder_checked(
+        tmp_path, monkeypatch, capsys, flag):
+    root = changed_repository(tmp_path)
+    out, canary = canaries(tmp_path)
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: [])
+    real = scan_repo.recheck
+
+    def recheck_then_swap(*args, **kwargs):   # the swap lands between the last check and the rename
+        real(*args, **kwargs)
+        swap('the parent folder, for a link', out, canary)
+
+    monkeypatch.setattr(scan_repo, 'recheck', recheck_then_swap)
+    assert scan_repo.main([str(root), flag, str(out / 'a' / 'sub' / 'report')]) == 0
+    capsys.readouterr()
+    assert [entry for entry in tree(canary) if not entry[1]] == [
+        (name, False, b'PCANARY\n') for name in ('other/report', 'report', 'sub/report')]
+    assert sorted(path.name for path in (out / 'a' / 'moved').iterdir()) == ['report']   # in the folder checked
+
+
+def test_outputs_and_the_store_are_refused_where_files_cannot_be_written_through_a_folder_handle(tmp_path,
+                                                                                                monkeypatch, capsys):
+    root = changed_repository(tmp_path)
+    monkeypatch.setattr(scan_repo, 'FOLDER_HANDLES', False)   # as on Windows
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **k: pytest.fail('refused before any work'))
+    for flag in ('--markdown', '--sarif', '--store'):
+        store = ['--repository', 'acme/web'] if flag == '--store' else []
+        assert scan_repo.main([str(root), flag, str(tmp_path / 'out'), *store]) == 2
+        assert capsys.readouterr().err == (f'error: {flag} {tmp_path / "out"} is a file this system cannot write '
+                                           'through a folder handle, no result issued.\n')
+    assert not (tmp_path / 'out').exists()
+
+
+def test_outputs_are_written_whole_with_the_modes_they_always_had_and_no_stale_temporary(tmp_path, capsys):
+    # A new P1 on a changed line still exits 1 and writes both reports. A new SARIF file is mode 0600 and a new
+    # Markdown file 0666 less the umask, as before 2.7.0; a SARIF file is always replaced by a 0600 one, and an
+    # existing Markdown file keeps its mode. The temporary a killed run left, or a link planted at its name, is
+    # removed, never written through. A folder link outside the tree (the operator's own) is followed.
+    root = changed_repository(tmp_path)
+    head = tmp_path / 'head.sarif'
+    head.write_text(sarif(('js/eval', 'app.js', 1, 'error')))
+    (tmp_path / 'real out').mkdir()
+    (tmp_path / 'out').symlink_to('real out')
+    folder = tmp_path / 'real out'
+    old = os.umask(0o022)
+    try:
+        for existing in (False, True):
+            if existing:
+                (folder / 'r.md').chmod(0o640)
+                (folder / 'r.sarif').chmod(0o644)
+                (folder / scan_repo.temporary_name('r.sarif', '.sarif_')).write_bytes(b'half')   # a killed run left it
+                (folder / scan_repo.temporary_name('r.md', '.markdown_')).symlink_to(tmp_path / 'victim')
+            assert scan_repo.main([str(root), '--import-sarif', str(head), '--markdown',
+                                   str(tmp_path / 'out' / 'r.md'), '--sarif', str(tmp_path / 'out' / 'r.sarif')]) == 1
+            capsys.readouterr()
+            assert sorted(path.name for path in folder.iterdir()) == ['r.md', 'r.sarif']   # no temporary
+            assert json.loads((folder / 'r.sarif').read_text())['runs'][0]['results']
+            assert (folder / 'r.md').read_text().startswith('#') or (folder / 'r.md').read_text()
+            assert stat.S_IMODE((folder / 'r.sarif').stat().st_mode) == 0o600
+            assert stat.S_IMODE((folder / 'r.md').stat().st_mode) == (0o640 if existing else 0o644)
+            assert not (tmp_path / 'victim').exists()
+    finally:
+        os.umask(old)
+
+
+# Every file the product code writes goes through scan_repo.staged() and placed(), the one writer that writes only
+# through the folder handle checked before any work, never follows a link, checks identity again just before the
+# rename, keeps the modes and leaves no stale temporary; or it is listed here with the reason it doesn't. A new write
+# site fails this test until it uses the writer or is listed.
+WRITE_SITES = {
+    ('scan_repo.py', 'stage_base', 'mkdir'): 'base versions, in the run\'s own new 0700 temporary folder',
+    ('scan_repo.py', 'stage_base', 'write_bytes'): 'base versions, in the run\'s own new 0700 temporary folder',
+    ('scan_repo.py', 'base_findings', 'tempfile.TemporaryDirectory'): 'that folder, created new and private',
+    ('scan_repo.py', 'imported_base', 'tempfile.TemporaryDirectory'): 'that folder, created new and private',
+    ('scan_repo.py', 'staged', 'os.unlink'): 'the shared writer: the stale temporary, in the folder held open',
+    ('scan_repo.py', 'staged', 'os.open'): 'the shared writer: the temporary, O_EXCL and O_NOFOLLOW, in that folder',
+    ('scan_repo.py', 'staged', 'open'): 'the shared writer: writes the temporary through that descriptor',
+    ('scan_repo.py', 'staged', 'os.chmod'): 'the shared writer: an existing Markdown file\'s mode, on its descriptor',
+    ('scan_repo.py', 'placed', 'os.replace'): 'the shared writer: renames its temporary onto the destination, both '
+                                              'relative to the folder held open, after recheck()',
+    ('scan_repo.py', 'discard', 'os.unlink'): 'the shared writer: a temporary, or a Markdown file this run created, '
+                                              'in the folder held open',
+    ('scan_repo.py', 'scanned', 'tempfile.TemporaryDirectory'): 'the rules file\'s folder, created new and private',
+    ('scan_repo.py', 'scanned', 'write_text'): 'the rules file, in that folder',
+    ('analyzers/semgrep_runner.py', 'run_semgrep', 'tempfile.TemporaryDirectory'): 'the scan copy, new and private',
+    ('analyzers/semgrep_runner.py', 'run_semgrep', 'mkdir'): 'the scan copy\'s folders, in that folder',
+    ('analyzers/semgrep_runner.py', 'run_semgrep', 'shutil.copyfile'): 'the scanned files, into that folder',
+    ('analyzers/semgrep_runner.py', 'run_semgrep', 'write_text'): 'an empty .semgrepignore, in that folder',
+    ('analyzers/semgrep_runner.py', 'run_semgrep', 'chmod'): 'that folder\'s modes, for the container',
+    ('analyzers/finding_store.py', '_transaction', 'os.open'): 'the new store: O_CREAT, O_EXCL, mode 0600',
+    ('analyzers/finding_store.py', '_transaction', 'sqlite3.connect'): 'the store, SQLite\'s own writes and journal; '
+                                                                       'main() checks its path first',
+    ('analyzers/finding_store.py', '_transaction', 'os.unlink'): 'the store this run created, when it fails',
+}
+WRITE_CALLS = {'write_text', 'write_bytes', 'os.replace', 'os.rename', 'os.open', 'os.unlink', 'os.remove', 'unlink',
+               'os.chmod', 'chmod', 'mkdir', 'os.mkdir', 'os.makedirs', 'touch', 'os.link', 'os.symlink', 'symlink_to',
+               'sqlite3.connect', 'shutil.copy', 'shutil.copy2', 'shutil.copyfile', 'shutil.copytree', 'shutil.move',
+               'shutil.rmtree', 'os.mkfifo', 'os.truncate'}
+READ_ONLY = {'O_RDONLY', 'O_NONBLOCK', 'O_NOFOLLOW', 'O_CLOEXEC', 'O_DIRECTORY', 'O_NOCTTY'}
+
+
+def write_sites(path):
+    """(file, function, call) for each place in `path` that may write a file: a call, or a reference passed on (such as
+    checked(target.write_bytes, ...)), to one of WRITE_CALLS or tempfile.*, open() in a mode that is not plain
+    reading, and os.open unless its flags are all for reading."""
+    import ast
+    found = []
+
+    def visit(node, function):
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            name = ast.unparse(child) if isinstance(child, ast.Attribute) else None
+            call = None
+            if name and name.startswith('tempfile.'):
+                call = name
+            elif name and name != 'os.open' and (name in WRITE_CALLS or (
+                    child.attr in WRITE_CALLS and not name.startswith(('os.', 'shutil.', 'sqlite3.')))):
+                call = name if name in WRITE_CALLS else child.attr
+            elif isinstance(child, ast.Call) and ast.unparse(child.func) == 'os.open':
+                flags = set(re.findall(r'O_[A-Z]+', ast.unparse(child.args[1]))) if len(child.args) > 1 else set()
+                call = None if flags and flags <= READ_ONLY else 'os.open'
+            elif isinstance(child, ast.Call) and ast.unparse(child.func) == 'open':
+                mode = child.args[1] if len(child.args) > 1 else next(
+                    (k.value for k in child.keywords if k.arg == 'mode'), None)
+                if mode is not None and not (isinstance(mode, ast.Constant) and set(mode.value) <= set('rbt')):
+                    call = 'open'
+            if call:
+                found.append((path.relative_to(ROOT).as_posix(), function, call))
+            visit(child, inner)
+
+    visit(ast.parse(path.read_text()), None)
+    return found
+
+
+def test_every_file_the_product_code_writes_goes_through_the_shared_writer_or_is_listed_with_its_reason():
+    sites = {site for path in [ROOT / 'scan_repo.py', *sorted((ROOT / 'analyzers').glob('*.py'))]
+             for site in write_sites(path)}
+    assert sites - set(WRITE_SITES) == set(), 'a new write site: use scan_repo.staged(), or list it with its reason'
+    assert set(WRITE_SITES) - sites == set(), 'a listed write site is gone: remove it from WRITE_SITES'
+
+
+@pytest.mark.parametrize('output', ['--markdown', '--sarif'])
+def test_a_report_whose_write_fails_part_way_leaves_the_old_file_as_it_was(tmp_path, output):
+    import resource
+    root = project(tmp_path / 'project', REPORTED)
+    report, folder = tmp_path / 'head.sarif', tmp_path / 'reports'
+    report.write_text((FIXTURES / 'semgrep.sarif').read_text())
+    folder.mkdir()
+    (folder / 'old').write_bytes(b'OLD report\n')
+
+    def small_files():   # a file-size limit of 64 bytes: the write fails part-way, as on a full disk
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
+
+    result = subprocess.run([sys.executable, 'scan_repo.py', str(root), '--import-sarif', str(report), output,
+                             str(folder / 'old')], cwd=ROOT, capture_output=True, text=True, timeout=60,
+                            preexec_fn=small_files)
+    assert result.returncode == 2 and result.stdout == '' and 'Traceback' not in result.stderr, result.stderr
+    assert result.stderr.startswith('error: could not write the ')
+    assert tree(folder) == [('old', False, b'OLD report\n')]   # the old bytes, and no temporary
+
+
+def test_an_input_report_that_is_a_named_pipe_is_refused_without_blocking(tmp_path, capsys):
+    root = project(tmp_path / 'project', REPORTED)
+    os.mkfifo(tmp_path / 'pipe.sarif')
+    assert scan_repo.main([str(root), '--import-sarif', str(tmp_path / 'pipe.sarif')]) == 2
+    assert 'not a regular file' in capsys.readouterr().err
+
+
+def test_the_time_limit_and_the_output_rules_are_documented_as_they_behave(tmp_path, monkeypatch, capsys):
+    docs = ' '.join((ROOT / 'docs' / 'command-line.md').read_text().split())
+    root = project(tmp_path / 'project', REPORTED)
+    monkeypatch.setattr(scan_repo, 'read_report', sleeping(scan_repo.read_report))
+    assert scan_repo.main([str(root), '--timeout', '1', '--import-sarif', str(FIXTURES / 'semgrep.sarif')]) == 2
+    line = capsys.readouterr().err.strip().replace('--timeout 1 seconds', '--timeout SECONDS seconds')
+    assert f'stops with exit status 2 and one line, `{line}`, and writes no file and nothing to the store.' in docs
+    assert 'Each git command it runs also stops after 120 seconds.' in docs and 'timeout=120' in inspect.getsource(
+        scan_repo.git)
+    assert '`--timeout` limits reading the reports and labelling their findings.' in docs
+    assert '`--timeout` is not used' not in docs
+    assert ('a `--markdown` or `--sarif` file is refused, with exit status 2 and one line, when it is the `--store` '
+            'file, an `--import-sarif` or `--base-sarif` report, the other output,') in docs
+    for sentence in ('is a symbolic link, whatever it leads to, and also when it leads nowhere: no file is created',
+                     'is not a regular file, such as `/dev/stdout`, a named pipe or a device: the error says `not a '
+                     'regular file`;', 'A new SARIF file has mode 0600, and an existing one is replaced by one with '
+                     'mode 0600. A new Markdown file has mode 0666 less the umask, and an existing one keeps its mode.',
+                     'leaves at most one, and the next run to that destination removes it first.',
+                     'Each file is written only into the folder that was checked.',
+                     'line, such as `error: --sarif FILE is in a folder that changed during the run, no result '
+                     'issued.`',
+                     'What is not guaranteed: a folder swapped after that last check still gets the file, but in the '
+                     'folder that was checked, not where its path now leads;', 'Writing through an open folder needs '
+                     'Linux or macOS.', 'stops the run with one line, `error: could not write the SARIF file FILE: '
+                     'REASON, no result issued.`'):
+        assert sentence in docs, sentence
+    store = ' '.join((ROOT / 'docs' / 'store.md').read_text().split())
+    assert ("Python's `sqlite3` can't open a database through an open folder." in store
+            and '`error: --store FILE is in a folder that changed during the run, no result issued.`' in store)

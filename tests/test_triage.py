@@ -1,6 +1,8 @@
 """Triage: which findings a pull request introduced, and how urgent they are. Offline only."""
 import json
+import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -392,6 +394,60 @@ def test_fingerprints_ignore_line_numbers_and_indentation_but_not_content(tmp_pa
     a, b, c, gone = (f['fingerprint'] for f in found)
     assert a == b and a != c and len(a) == 16 and gone is None
 
+
+def test_fingerprints_never_open_a_named_pipe(tmp_path):
+    # A FIFO, device or socket is not source code: it is refused before it is opened, so reading never blocks on it.
+    (tmp_path / 'a.py').write_text('os.system(cmd)\n')
+    os.mkfifo(tmp_path / 'pipe.py')
+    found = []
+    reader = threading.Thread(target=lambda: found.extend(
+        add_fingerprints([finding('pipe.py', 1), finding('a.py', 1)], str(tmp_path))), daemon=True)
+    reader.start()
+    reader.join(5)
+    try:
+        assert not reader.is_alive(), 'add_fingerprints blocked on a named pipe'
+    finally:
+        if reader.is_alive():   # let the blocked reader go: open the pipe's other end
+            os.close(os.open(tmp_path / 'pipe.py', os.O_WRONLY | os.O_NONBLOCK))
+    assert found[0]['fingerprint'] is None and len(found[1]['fingerprint']) == 16
+
+
+class CountingLines(ChangedLines):
+    """Changed lines that count each time labelling reads one: the work it does, which must not grow with the line
+    numbers a finding gives. Walking a long range stops at once instead of running for minutes."""
+    reads = 0
+
+    def count(self):
+        CountingLines.reads += 1
+        assert CountingLines.reads < 1000, 'labelling walked the line range'
+
+    def __contains__(self, line):
+        self.count()
+        return super().__contains__(line)
+
+    def __iter__(self):
+        for line in super().__iter__():
+            self.count()
+            yield line
+
+
+def test_labelling_cost_does_not_depend_on_the_line_numbers_a_finding_gives():
+    work = {}
+    for span in (2, 80_000_002):
+        changed = {'app.py': CountingLines({90_000_000, 90_000_001})}   # lines after the finding: untouched
+        CountingLines.reads = 0
+        labelled, _ = label([finding('app.py', 1, span)], changed, {'app.py': 'app.py'}, lambda paths: [])
+        work[span] = CountingLines.reads
+        assert labelled[0]['new_because'] == 'not in the base version', span
+    assert work[2] == work[80_000_002]
+
+
+@pytest.mark.parametrize('start,end,touches', [(5, 5, True), (1, 4, False), (6, 9, False), (4, 6, True),
+                                               (1, 10 ** 6, True), (6, 10 ** 6, False), (10 ** 5, 10 ** 6, False)])
+def test_a_finding_is_on_a_changed_line_exactly_when_its_range_holds_one(start, end, touches):
+    for lines in ({5}, ChangedLines({5})):
+        assert needs_base([finding('app.py', start, end)], {'app.py': lines}) == ([] if touches else ['app.py'])
+        assert triage([finding('app.py', start, end)], {'app.py': lines})[0]['new'] is touches
 
 def run_pipeline_with_base(tmp_path, monkeypatch, head_text, base_text, scan, changed, compare=None):
     """The real pipeline with a head and a base snapshot; `scan(root)` plays Semgrep for one snapshot."""
