@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.7.0] - 2026-12-02
+
+This release uses SQLite schema 4 for the optional finding store. Stores from earlier unreleased builds (schemas 1–3) migrate forward on first use; the staged entries below retain their original schema references.
+
 ### Fixed
 - **`--import-sarif` now refuses a report whose rule references or file paths do not resolve, or whose fields have the wrong type, with exit status 2 and no result; before, some such reports were imported with another priority or left out, and some stopped with a traceback.** A result's `ruleId` and rule index must name one rule in the run's rules, every file a report names must be a regular file in the checkout before `--base` leaves unchanged files out, and `kind`, `level`, a rule's default level, `uriBaseId` and a tool notification's level must each be one of SARIF's known strings. Valid reports import as before. `docs/triage.md`, "Imported SARIF reports", has the rules. (GHSA-457q-fgcf-9g8f) [W-sast-triage-SARIF-TYPES]
 - **Malformed finding-store values could raise a traceback, and empty old-format runs could be adopted as baselines; store reads now refuse malformed data cleanly and baseline adoption requires recorded format evidence.** For example, an invalid first-seen timestamp makes `--list-findings`, `--accept-risk`, `--adopt-baseline` and a scan with `--store` exit 2 with one `cannot use this store` error line and unchanged store bytes. Schema version 3 records each run's format: a pre-version-2 run is refused as a baseline even with zero findings. Empty runs from older draft stores have no format evidence and require a fresh full scan, which records a new run instead of replaying the old empty run. [W-sast-triage-F-4.3]
