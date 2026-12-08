@@ -36,6 +36,35 @@ F-5.6 and then F-5.7 are built next, before Step 9 and before any new feature: t
 
 Step 9 is the one exception to step-number order among features: it is built after F-5.6 and F-5.7 and before the rest of Step 5 (F-5.1–F-5.5), because clearer findings, preserved evidence and readable scan completion help a developer on one repository without a hosted service. Its number is higher only because item IDs are never renumbered. F-5.1–F-5.5 and Steps 6–8 follow Step 9. Step 10 is last: two separate experiments, each started only after Step 8. The whole order: F-5.6, F-5.7, Step 9, F-5.1–F-5.5, Steps 6–8, Step 10.
 
+### The next 20, in build order
+
+These 20 items are ranked by what gives a first useful result soonest: an installable release, findings a developer can read, preserved scanner evidence, then governance and operations. F-5.6 and F-5.7 keep their place ahead of all of them. After those two, the first built are ranks 4, 9, 10, 12 and 17, in that order, then the rest by rank. Steps 11 and 12 are new, so their IDs follow the existing ones; nothing is renumbered. An item marked `Needs owner` is not built until Robin decides it. Existing items keep their rows as they are; a rank marked "row unchanged" has no new text yet.
+
+| Rank | Item | Owner | Where |
+|---:|---|---|---|
+| 1 | F-12.2 Versioned command-line wheel with a pinned install recipe | Needs owner | Step 12, new |
+| 2 | F-9.1 Show rule guidance with each finding | Needs owner | Step 9, row unchanged |
+| 3 | F-9.3 Preserve scanner provenance and supplied trace context | Needs owner | Step 9, row unchanged |
+| 4 | F-9.5 Report scan completion, coverage and elapsed time | Needs owner | Step 9, written in full |
+| 5 | F-9.4 Show why a finding has its priority | Needs owner | Step 9, row unchanged |
+| 6 | F-12.3 Action inputs for supplied SARIF reports | Needs owner | Step 12, new |
+| 7 | F-12.1 Release-pinned quick start | none | Step 12, new |
+| 8 | F-12.4 Monorepo component identity | Needs owner | Step 12, new |
+| 9 | F-11.1 Preview a baseline adoption | none | Step 11, new, in full |
+| 10 | F-11.2 Review accepted-risk exceptions | none | Step 11, new, in full |
+| 11 | F-6.3 Export stored findings as SARIF, CSV and JSON | Needs owner | Step 6, row unchanged |
+| 12 | F-11.3 SARIF compatibility diagnostic | none | Step 11, new, in full |
+| 13 | F-9.2 Suggest fixes for selected rules | Needs owner | Step 9, row unchanged |
+| 14 | F-5.4 Load centrally governed team gate policy | Needs owner | Step 5, row unchanged |
+| 15 | F-5.1 Opt-in gate on new P2 findings | Needs owner | Step 5, row unchanged |
+| 16 | F-8.4 Specify release provenance and recurring supply-chain checks, to be extended into a release-evidence verifier | Needs owner | Step 8, row unchanged; the extension arrives by a later roadmap PR |
+| 17 | F-11.4 Preview finding-history matches after file moves | none | Step 11, new, in full |
+| 18 | F-8.2 Make security decisions auditable with a hash chain | Needs owner | Step 8, row unchanged |
+| 19 | F-8.1 Define operational signals and alert contracts | Needs owner | Step 8, row unchanged |
+| 20 | F-7.3 Drain a worker without losing claimed jobs | Needs owner | Step 7, row unchanged |
+
+Where this order and the whole-order sentence above differ, this order wins for these 20 items; every other item keeps the order above.
+
 ## Step 1: Quick wins (no owner decisions)
 
 Goal: Users can export SARIF, diagnose missing base history and use the existing CLI controls and reports through the tokenless Action.
@@ -286,7 +315,6 @@ Done when: a developer can read, from a scan's outputs, each finding's guidance,
 | F-9.2 | Suggest fixes for selected rules | M | planned | Needs owner | Written when the owner decision is recorded. |
 | F-9.3 | Preserve scanner provenance and supplied trace context | M | planned | Needs owner | Written when the owner decision is recorded. |
 | F-9.4 | Show why a finding has its priority | S | planned | Needs owner | Written when the owner decision is recorded. |
-| F-9.5 | Report scan completion, coverage and elapsed time | M | planned | Needs owner | Written when the owner decision is recorded. |
 
 Why, one sentence per item:
 
@@ -294,7 +322,24 @@ Why, one sentence per item:
 - F-9.2: No rule file under `rules/` defines a `fix:` and imported findings carry none (`"fix": None` in `analyzers/sarif_import.py`).
 - F-9.3: The SARIF import keeps the reporting tool's name but reads no trace context from a report (`analyzers/sarif_import.py`), so evidence a scanner supplied is lost before a developer sees it.
 - F-9.4: Triage records why a finding is new (`new_because` in `analyzers/triage.py`) but no reason for its P1–P3 rank.
-- F-9.5: A scan lists skipped paths (`skipped_paths()` in `scan_repo.py`) but reports no elapsed time.
+- F-9.5 is written in full below.
+
+### F-9.5 Report scan completion, coverage and elapsed time
+
+- Status: planned
+- Owner: Needs owner
+- Why: A scan lists the paths it skipped (`skipped_paths()` in `scan_repo.py`, line 506) but reports no elapsed time, and `print_report` (`scan_repo.py`, line 1475) writes `files_scanned` and `skipped_paths` without saying whether the run completed. A run with no supported files ends `neutral` (`scanned`, `scan_repo.py`, line 1176), which reads like a clean result. A scan that is refused instead exits 2 with no result, so a result that exists is already a completed one; the report just never says so.
+- Acceptance:
+  - `scan_repo.py DIR --json` adds one object, `completion`, and changes no existing key, value or key order: removing `completion` from the new output gives the output of the same command before this item, for a full scan, a `--base` scan and an `--import-sarif` run.
+  - For a scan, `completion` holds `state` (`complete`, or `nothing_to_scan` when no supported file was found), `files_selected` (files handed to the scanner), `files_scanned` (equal to `files_selected`: a result is issued only when the scanner reported every selected file, `semgrep_runner.py` line 274) and `files_skipped` (the length of `skipped_paths` for a full scan, of `skipped_changed_files` with `--base`), and `seconds`: `select`, `scan`, `triage` and `total`, each a number of seconds with three decimals.
+  - For `--import-sarif`, `state` is `imported`, `files_selected`, `files_scanned` and `files_skipped` are `null` (no scan ran, and a report does not show that it covered the repository), and `seconds` has `total` only.
+  - Timings come from one clock that a test replaces: with a fake clock, each phase's seconds equal the fake time between its start and end, and `total` is at least their sum. A test with a stub scanner shows `files_scanned` equal to `files_selected`, and a stub that omits a selected file still exits 2 with no result, as today.
+  - The console report prints one line after the file count: `Completed: <state>; files selected N, scanned N, skipped N; N.NNN s (select N.NNN, scan N.NNN, triage N.NNN).` For an import it prints `Completed: imported reports (no scan); N.NNN s.` The Markdown file, the SARIF file, the annotations and the exit status are byte-for-byte unchanged, and so are the findings' fingerprints and the `--store` contents.
+  - Never guess: the scan's file counts are read from lists the run already holds; no count is estimated, and a phase that did not run (no files) reports `0.000`, not a missing key.
+  - `docs/command-line.md` documents `completion` and says a timing is elapsed wall time on the machine that ran the scan, not a benchmark; CHANGELOG.md lists it under "Unreleased".
+- Out of scope: any change to `run_semgrep` or the GitHub App's output; performance tuning or a time budget; storing timings in the finding store; a new exit code, gate rule or dependency; coverage of an imported report's repository.
+- Touches: scan_repo.py, tests/test_scan_repo.py, docs/command-line.md, CHANGELOG.md
+- Size: M
 
 ## Step 10: Later experiments
 
@@ -311,6 +356,92 @@ Why, one sentence per item:
 
 - F-10.1: Rules match within one file (README.md, "Scope and limits"), so whether a finding can be reached from a route or handler is unknown today.
 - F-10.2: A scan needs no network (README.md, docs/command-line.md), so no explanation in its output is model-written today.
+
+## Step 11: Read-only views of what stored decisions and reports would do
+
+Goal: Let a team see what a baseline, an accepted risk, a SARIF report or a moved file would do before anything changes.
+
+Done when: each of the four commands below runs against a real store or report, leaves it byte for byte unchanged, and refuses what it cannot read with exit 2 instead of guessing.
+
+Every item here is read-only. A new store or report action exits 0 when it can show its result and 2 when it cannot; it never exits 1, since it is not a gate, and it changes no exit code, gate rule or existing output. It reads a store only through the checks that every store action already applies, so a store that is malformed, from a newer schema or not a store is refused whole, with no partial result. None adds a dependency.
+
+### F-11.1 Preview a baseline adoption (`--preview-baseline RUN`)
+
+- Status: planned
+- Why: `--adopt-baseline RUN` changes later scans at once (`adopt_baseline`, `analyzers/finding_store.py`, line 448; `store_action`, `scan_repo.py`, line 1350), and a full scan then labels every finding the run saw as pre-existing (`decisions`, `finding_store.py`, line 474). Nothing shows which findings that would cover, or whether a gate that fails today would pass after it, before the adoption is recorded.
+- Acceptance:
+  - `scan_repo.py . --store FILE --repository NAME --preview-baseline RUN` exits 0 and prints, from the store alone and with no scan: run `RUN`, its scope, how many findings it holds, and for the latest complete run of the same scope that is not `RUN`: how many of its findings the baseline would make pre-existing and how many would stay new, each by priority, and `gate_now` and `gate_after` (`fail` when a new P1 exists, else `pass`, the rule a scan applies). With no such later run it prints `latest_run: null` and no counts. `--json` prints the same fields as one JSON object.
+  - Read-only: the SHA-256 of the store file is the same before and after, no `-journal` or `-wal` file is left beside it, and the command works on a store file whose permissions are read-only (mode 0444). A test fails if the store is opened for writing.
+  - Same refusals as the real action: for an unknown run, an incomplete run, a run of another scope, a run recorded before the store kept each run's findings and a run of another repository, it exits 2 with the message `--adopt-baseline` gives for the same case, prints nothing on stdout, and leaves the store unchanged. A test runs both commands on each case and compares the messages.
+  - Never guess: a store from a newer or unknown schema version, a file that is not a store, and a stored value outside what the store defines each give exit 2 and no counts. A finding whose identity cannot be established is counted under `unidentified` and in neither number.
+  - Preview and application agree: a test records two full runs, previews run 1, adopts it with `--adopt-baseline 1`, scans again, and finds the same numbers of new and pre-existing findings and the same gate as the preview said.
+  - `--preview-baseline` with a scan option, another store action or `--actor` exits 2 with a usage error, as `--list-findings` does.
+  - `docs/store.md` ("Baseline") and `docs/command-line.md` describe it and say that it records nothing; CHANGELOG.md lists it under "Unreleased".
+- Out of scope: adopting a baseline or any other write to the store; a second baseline or suppression mechanism; changing `adopt_baseline`, a scan's labels, exit codes or the gate; a schema change; an Action input; a dependency.
+- Touches: scan_repo.py, analyzers/finding_store.py, tests/test_finding_store.py, tests/test_scan_repo.py, docs/store.md, docs/command-line.md, CHANGELOG.md
+- Size: M
+
+### F-11.2 Review accepted-risk exceptions (`--list-exceptions`)
+
+- Status: planned
+- Why: Accepted risks and their revocations are stored with who, why and when (`accept_risk`, line 401, and `revoke_risk`, line 427, in `analyzers/finding_store.py`), but `--list-findings` shows only the latest expiry date of an open finding (`open_findings`, line 511; `print_findings`, `scan_repo.py`, line 1379). A reviewer cannot see the reason, the actor, a revoked record or an expiry that is coming, without reading the SQLite file.
+- Acceptance:
+  - `scan_repo.py . --store FILE --repository NAME --list-exceptions` exits 0 and lists every accepted-risk record of the repository, ordered by expiry then record id, each with: record id, finding id, `path`, `rule_id`, `actor`, `reason`, `accepted_at`, `expires_at`, `state` (`active`, `expired` or `revoked`; a revoked record is `revoked` even when its expiry has passed), `revoked_at`, `revoked_by`, `revoked_reason`, and `expiring_soon` (true only for an active record that expires within 30 days, a number written in the code and in `docs/store.md`). Times are the store's own UTC stamps. `--json` gives the same fields.
+  - A fake clock tests every boundary: an expiry 31, 30 and 29 days away, exactly at the clock, and just before and after it, and a record revoked before and after its expiry. With no records it prints `0 accepted-risk records` and exits 0.
+  - The output never calls an actor verified: the console report ends with `Actors are recorded as typed; sast-triage does not verify them.` and `--json` has `"actors_verified": false`.
+  - Read-only, with the same store checks and tests as F-11.1: the store file's SHA-256 is unchanged, nothing is left beside it, and a store that is unreadable, newer or has a malformed stored value gives exit 2 and no partial list.
+  - The listing does not change what a scan treats as accepted: a scan before and after has identical output and exit status, and an expired or revoked record is listed but still decides nothing.
+  - `--list-exceptions` with a scan option, another store action, `--actor`, `--reason` or `--until` exits 2 with a usage error; with `--json` it is allowed, as for `--list-findings`.
+  - `docs/store.md` ("Accepted risk") and `docs/command-line.md` describe it; CHANGELOG.md lists it under "Unreleased".
+- Out of scope: accepting, revoking or extending a risk; a notification or a gate on an expiring record; verifying who an actor is; a schema change; a dependency.
+- Touches: scan_repo.py, analyzers/finding_store.py, tests/test_finding_store.py, tests/test_scan_repo.py, docs/store.md, docs/command-line.md, CHANGELOG.md
+- Size: S
+
+### F-11.3 SARIF compatibility diagnostic (`--check-sarif FILE`)
+
+- Status: planned
+- Why: `--import-sarif` refuses a report with a single error line (`read_report`, `scan_repo.py`, line 1192) and silently ignores what it does not use: results that are not `fail`, locations after the first, and every structure the importer never reads (`_read_result`, `analyzers/sarif_import.py`, line 274). A team bringing a Semgrep or CodeQL report cannot tell what was dropped, or what to change in a refused one.
+- Acceptance:
+  - `scan_repo.py DIR --check-sarif FILE` (repeatable) reads each report with the importer's own `load_report` (`analyzers/sarif_import.py`, line 73) and no second parser: it runs no scan, writes no file, reads no store and needs no git history. For every report under `tests/fixtures/sarif`, it exits 0 exactly when `--import-sarif` accepts the same report and 2 exactly when it refuses it; a test checks every fixture both ways.
+  - For a report the importer accepts it exits 0 and prints, for each run: the tool name, how many results are findings, how many are not (a `kind` other than `fail`) and how many findings have no `partialFingerprints` value (they could not be stored). It also counts the results that carry each of these structures, which the importer does not use: `codeFlows`, `relatedLocations`, `suppressions`, `baselineState`, `fixes`, and locations after the first. A count is shown only for what is present in the report; a structure not in that list is never named.
+  - For a report the importer refuses it exits 2 and prints the importer's own error, which names the run and result, followed by one line starting `To fix:` for each of these refusals: not SARIF 2.1.0; no `results` list; an invocation that is not successful; a result with no file location; a uri that is not a contained relative path; an unknown level, kind or rule index; reports that name different repositories; a report over the size limit. Any other refusal prints the error with no `To fix:` line, never a guessed one. A test feeds one fixture for each case above and one for another refusal.
+  - The output states `This lists what sast-triage imports. It does not certify that the report conforms to SARIF.` and never uses the words "valid" or "conformant" about a report.
+  - A report that cannot be read (missing, not a regular file, a FIFO) gives exit 2 with the importer's error, and no case hangs.
+  - `--json` prints the same facts as one JSON object per report. `--check-sarif` with a scan option, `--store` or `--import-sarif` exits 2 with a usage error. It never exits 1.
+  - `docs/command-line.md` ("Imported reports") describes it; CHANGELOG.md lists it under "Unreleased".
+- Out of scope: reading more of a report (trace context is F-9.3); changing what `--import-sarif` accepts or refuses; any claim of SARIF conformance; a new adapter; a dependency.
+- Touches: scan_repo.py, analyzers/sarif_import.py, tests/test_sarif_import.py, tests/test_scan_repo.py, docs/command-line.md, CHANGELOG.md
+- Size: M
+
+### F-11.4 Preview finding-history matches after file moves (`--preview-moves`)
+
+- Status: planned
+- Why: A stored finding's identity includes its `path` (`docs/store.md`, line 37; `identify`, `analyzers/finding_store.py`, line 151), so after a file moves, the old record is marked fixed (`_mark_fixed`, line 377) and the finding at the new path is first seen. An accepted risk or baseline membership stays with the old record. Nobody can see which old and new records look like the same finding.
+- Acceptance:
+  - `scan_repo.py . --store FILE --repository NAME --preview-moves` exits 0 and lists possible matches from the stored data alone: an old record is paired with a new one only when both have the same `tool`, `rule_id` and `fingerprint` and a different `path`, the old one was marked fixed by a complete run, and the new one was first seen in that same run. Each pair shows both records' ids, paths, lines and priority, whether the old record had an active accepted risk or was in an adopted baseline, and the words `possible match, needs review`.
+  - Never guess: a record with no fingerprint, or whose lines changed (so its fingerprint differs), is never paired. When one old record matches several new ones or the other way round, each such record is listed with `ambiguous: true` and no pair is suggested. The output says that a match is not proof that a file was moved, and the command does not read git history.
+  - Nothing moves: a test shows that after the preview the accepted-risk records, baseline, finding records and statuses are unchanged, the store file's SHA-256 is the same, a following scan has the same output, exit status and gate as one without the preview, and no accepted risk or baseline membership applies to the new record.
+  - Cases covered: a file moved between two complete runs (one pair); a file copied so two new records match one old (ambiguous); a moved file whose matching lines were edited (no pair); a finding with no fingerprint (no pair); an old record from a `--base` or imported run (never paired, as only a complete run marks anything fixed); no moves (prints `0 possible matches`, exit 0).
+  - Same read-only and refusal rules as F-11.1: a store that is unreadable, newer or has a malformed stored value gives exit 2 and no partial list; `--json` gives the same fields; it never exits 1; a scan option or another store action with it exits 2.
+  - `docs/store.md` ("What makes a finding") and `docs/command-line.md` describe it; CHANGELOG.md lists it under "Unreleased".
+- Out of scope: transferring an accepted risk or baseline membership, re-keying a finding, changing finding identity or the gate, or any write to the store; detecting moves from git history; a dependency.
+- Touches: scan_repo.py, analyzers/finding_store.py, tests/test_finding_store.py, tests/test_scan_repo.py, docs/store.md, docs/command-line.md, CHANGELOG.md
+- Size: M
+
+## Step 12: Install, quick start and wider inputs
+
+Goal: Make the finished work installable and easy to try, then widen what the Action accepts and how a monorepo is named.
+
+Done when: a new user can install a pinned release and run the quick start's three examples offline, and the Action and monorepo rows have an owner decision recorded.
+
+Full Why, Out of scope and Touches of these rows arrive by roadmap PR before their step becomes current.
+
+| ID | Item | Size | Status | Owner | Acceptance |
+|---|---|---|---|---|---|
+| F-12.1 | Release-pinned quick start with new, pre-existing and error examples | S | planned | none | `docs/quick-start.md` names a release tag in every install command and no branch; it holds three examples, each with a fixture and its expected exit status (a new P1 exits 1, only pre-existing findings exit 0, a bad `--base` exits 2), and a test runs each command on its fixture and checks the status and the first output line; every option it uses is in that release's `docs/command-line.md`; a comparison table lists the documented defaults of the Semgrep CLI and CodeQL, each row naming the page it states and the date it was read, and no sentence says that blocking only new serious findings is unique to sast-triage (a test fails on "only", "unique", "unlike" and "first" in the table's text). |
+| F-12.2 | Versioned command-line wheel with a pinned install recipe | M | planned | Needs owner | The wheel built from a release tag contains `analyzers/sarif_import.py` and `analyzers/finding_store.py`; installed offline into a fresh virtual environment with `requirements-cli.lock`, its `sast-triage` entry point scans `tests/fixtures/project` with exit 1 and runs `--import-sarif` on a report in `tests/fixtures/sarif` with the exit status `scan_repo.py` gives; the README's install recipe names the exact version and the wheel's SHA-256, and a test checks both against the built file. The item ends at a verified file. |
+| F-12.3 | Action inputs for supplied head and base SARIF reports | M | planned | Needs owner | `action.yml` has optional inputs `import-sarif` and `base-sarif`, default `""`; empty leaves today's arguments unchanged, set adds `--import-sarif` and `--base-sarif`; both reach the script only through environment variables; a test runs the step's script with a stub interpreter and checks exit 0, 1 and 2 equal the command line's for the same inputs, including `base-sarif` set without `base` (exit 2, no result) and paths with spaces; README "GitHub Action" documents both inputs. |
+| F-12.4 | Monorepo component identity and distinct SARIF categories | M | planned | Needs owner | A fixture repository with two components, scanned separately with a component name each, gives SARIF files whose `runs[0].automationDetails.id` differ and whose result paths are relative to the repository root with `/` separators; a store run of one component never marks the other's findings fixed; a component name that is empty, over 64 characters or holds a control character exits 2 with no result. |
 
 ## Cross-cutting tracks
 
