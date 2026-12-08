@@ -1245,6 +1245,24 @@ def test_action_timeout_that_is_not_a_whole_number_exits_two_with_no_result_as_t
         assert result.stdout == '' and result.summary is None and not result.report.exists(), timeout
 
 
+@pytest.mark.parametrize('timeout', ['0', '-5', '-1', 'abc'])
+def test_timeout_that_is_not_a_positive_whole_number_is_a_usage_error_before_any_scan(tmp_path, monkeypatch, capsys,
+                                                                                    scan_step, timeout):
+    root = pre_existing_only(tmp_path / 'checkout')
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *a, **o: pytest.fail('the scanner ran'))
+    with pytest.raises(SystemExit) as stopped:
+        scan_repo.main([str(root), '--timeout', timeout])
+    captured = capsys.readouterr()
+    assert stopped.value.code == 2 and captured.out == ''
+    assert ': error: argument --timeout: ' in captured.err and timeout in captured.err, captured.err
+    cli = command_line(root, '--timeout', timeout)
+    last = cli.stderr.splitlines()[-1]
+    assert cli.returncode == 2 and last.startswith('scan_repo.py: error: argument --timeout: '), cli.stderr
+    result = scan_step(root, base='none', timeout=timeout)      # the Action's input reaches the same check
+    assert result.returncode == 2 and result.stderr.splitlines()[-1] == last, result.stderr
+    assert result.stdout == '' and result.summary is None and not result.report.exists()
+
+
 @pytest.mark.parametrize('base,code,gate', [
     ('main', 0, b'**Gate: PASS**'),          # a base ref: the P1 is on an untouched line, so pre-existing
     ('none', 1, b'**Gate: FAIL**'),          # base: none: a full scan, where every finding is new
