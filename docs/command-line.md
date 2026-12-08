@@ -27,7 +27,7 @@ scan_repo.py DIRECTORY --store FILE --repository NAME (--accept-risk FINDING --u
 | `--base REF` | Scans only the files changed since the merge base of `REF` and `HEAD`, and labels each finding as for a pull request: see [How triage works](triage.md) |
 | `--json` | Prints the result as JSON instead of the report |
 | `--markdown FILE` | Also writes the Markdown summary to `FILE`. It is written only when the scan issues a result (exit status 0 or 1): a scan that stops with exit status 2 creates no file and leaves an existing file with its old content, apart from the cases under [Exit codes](#exit-codes) |
-| `--timeout SECONDS` | Limits each Semgrep run, and separately all the rest of the run's work, to `SECONDS` (default: 300): see [Time limit](#time-limit) |
+| `--timeout SECONDS` | Limits each Semgrep run, and separately all the rest of the run's work, to `SECONDS`, a whole number of 1 or more (default: 300): see [Time limit](#time-limit) |
 | `--sarif FILE` | Also writes the findings as a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/) file |
 | `--import-sarif FILE` | Triages the findings of a SARIF report instead of scanning: see [Imported reports](#imported-reports). Repeat it for several reports |
 | `--base-sarif FILE` | With `--import-sarif` and `--base`, a report of the base version. Repeat it for several reports |
@@ -102,8 +102,9 @@ run's work: reading `--import-sarif` and `--base-sarif` reports, listing the fil
 `--base`, reading base versions, fingerprinting and labelling the findings. Each git command it runs also
 stops after 120 seconds. A run that takes longer than `--timeout` stops with exit status 2 and one line,
 `error: the run took longer than --timeout SECONDS seconds, no result issued.`, and writes no file and
-nothing to the store. The limit needs the interval timers of Linux and macOS; a `--timeout` of 0 or less
-sets none.
+nothing to the store. The limit needs the interval timers of Linux and macOS. A `--timeout` that is not a
+whole number of 1 or more, such as `0`, `-5` or `abc`, is a usage error: the run stops with exit status 2
+before it scans anything.
 
 ## Skipped files
 
@@ -163,7 +164,7 @@ it.
 |---|---|
 | 0 | The gate passes: no new P1 finding, or nothing to scan |
 | 1 | The gate fails: at least one new P1 finding |
-| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, a run that takes longer than `--timeout`, a `--markdown`, `--sarif` or `--store` file that is a symbolic link, is reached through one in `DIRECTORY`, is not a regular file or has another name in `DIRECTORY` (a hard link), a `--markdown` or `--sarif` destination that can't be written or is the `--store` file, an input report, a file the run reads or the other output, a `--store` that can't be used or refuses a decision (see [Finding store](store.md#failures)), or with `--import-sarif`: a report that is not a regular file, is over 16 MiB or is malformed, reports that name different repositories, `--base` without `--base-sarif`, or a finding in a file that is missing, a symbolic link or over 1 MiB |
+| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number of 1 or more, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, a run that takes longer than `--timeout`, a `--markdown`, `--sarif` or `--store` file that is a symbolic link, is reached through one in `DIRECTORY`, is not a regular file or has another name in `DIRECTORY` (a hard link), a `--markdown` or `--sarif` destination that can't be written or is the `--store` file, an input report, a file the run reads or the other output, a `--store` that can't be used or refuses a decision (see [Finding store](store.md#failures)), or with `--import-sarif`: a report that is not a regular file, is over 16 MiB or is malformed, reports that name different repositories, `--base` without `--base-sarif`, or a finding in a file that is missing, a symbolic link or over 1 MiB |
 
 With exit status 2 no result is issued:
 

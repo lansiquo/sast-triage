@@ -968,6 +968,8 @@ def arguments(argv):
     parser.add_argument('--repository', metavar='NAME', help='with --store: the name the findings are stored under')
     store_action_options(parser)
     args = parser.parse_args(argv)
+    if args.timeout < 1:   # 0 or less would set no limit on the run's own work and cut Semgrep short
+        parser.error(f"argument --timeout: must be a whole number of seconds, 1 or more: '{args.timeout}'")
     store_action_usage(parser, args)
     if args.github_annotations and args.json:
         parser.error('--github-annotations cannot be used with --json: the commands would not be JSON')
