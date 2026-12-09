@@ -550,11 +550,20 @@ def _local_ruleset(config: Optional[str], repo_root: str) -> str:
 
 def _parse_json_or_raise(stdout: str) -> Dict[str, Any]:
     try:
-        return json.loads(stdout or "{}")
+        return json.loads(stdout or "{}", object_pairs_hook=_unique_keys)
     except (json.JSONDecodeError, RecursionError) as e:   # not JSON, or nested past the parser's own limit
         sample = (stdout or "").strip()[:800]
         reason = "Scanner output is nested too deeply" if isinstance(e, RecursionError) else str(e)
         raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout=sample, stderr=reason)
+
+
+def _unique_keys(pairs):
+    """An object of the scanner's output. A repeated key is refused: the reader would see only one of its values."""
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout="",
+                                     stderr="Scanner output repeats a key")
+    return data
 
 
 def _validate_results(results, cmd):
@@ -655,6 +664,11 @@ def _severity_floor(raw: Optional[str]) -> Optional[str]:
     if val in {"", "NONE", "OFF", "DISABLE"}:
         return None
     return _normalize_severity(val)
+
+
+def _unknown_severity_floor(raw: Optional[str]) -> bool:
+    """True when the floor is set to a value that names no severity, so _severity_floor counts it as LOW."""
+    return _severity_floor(raw) == "LOW" and (raw or "").strip().upper() != "LOW"
 
 
 def _annotation_level(f: Dict[str, Any]) -> str:

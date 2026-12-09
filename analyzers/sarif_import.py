@@ -13,6 +13,8 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
+from analyzers.triage import is_test_path
+
 # Limits. Exceeding any of them makes the report malformed.
 MAX_BYTES = 16 * 1024 * 1024    # the report file
 MAX_DEPTH = 64                  # JSON nesting of objects and arrays
@@ -28,6 +30,13 @@ MAX_INTEGER_DIGITS = 15         # digits in any JSON integer
 SECURITY_SEVERITY = ((9.0, "CRITICAL"), (7.0, "HIGH"), (4.0, "MEDIUM"), (0.1, "LOW"))
 LEVEL_SEVERITY = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW", "none": "LOW"}
 DEFAULT_LEVEL = "warning"       # SARIF 2.1.0, 3.27.10: no level on the result or its rule
+# sast-triage's own SARIF keeps each finding's priority in properties.priority; its level only says how to show
+# it (a pre-existing P1 is a note). In a run of that tool the priority decides, through the severity that gives
+# it again: P1 is HIGH in runtime code, P2 HIGH in test code and MEDIUM in runtime code, P3 LOW. A priority that
+# is missing or anything else, a P1 in test code included, leaves the table above to decide.
+OWN_TOOL = "sast-triage"
+OWN_PRIORITY_SEVERITY = {("P1", False): "HIGH", ("P2", True): "HIGH", ("P2", False): "MEDIUM",
+                         ("P3", True): "LOW", ("P3", False): "LOW"}
 
 RESULT_KINDS = {"fail", "pass", "review", "open", "notApplicable", "informational"}
 SOURCE_ROOT = "%SRCROOT%"
@@ -40,10 +49,12 @@ BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _FORMATTING = "\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
 UNSAFE_TEXT = re.compile(f"[\x00-\x08\x0b-\x1f{_FORMATTING}]")
 UNSAFE_NAME = re.compile(f"[\x00-\x1f{_FORMATTING}]")
-# In a decoded path: a colon (any scheme, a Windows drive or drive-relative path, an NTFS stream), a
-# backslash (a Windows separator, so UNC and rooted paths), `?` or `#` (a query or fragment), or a `%`
-# escape that would decode again.
-UNSAFE_PATH = re.compile(f"[\x00-\x1f{_FORMATTING}:\\\\?#]|%[0-9A-Fa-f]{{2}}")
+# In a decoded path: a colon (any scheme, a Windows drive or drive-relative path, an NTFS stream) or a
+# backslash (a Windows separator, so UNC and rooted paths). A `?` or `#` is refused before decoding (a query
+# or fragment); decoded from `%3F` or `%23`, it is part of a name.
+UNSAFE_PATH = re.compile(f"[\x00-\x1f{_FORMATTING}:\\\\]")
+PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
+MAX_URI_DECODES = 5             # forms of a uri path checked: decoded once, then as up to 4 more decodes read it
 SURROGATE = re.compile("[\ud800-\udfff]")
 SECURITY_SEVERITY_TEXT = re.compile(r"^[0-9]{1,2}(?:\.[0-9]{1,3})?$")
 CODEQL_CWE = re.compile(r"^external/cwe/cwe-([0-9]{1,5})$", re.IGNORECASE)
@@ -183,7 +194,7 @@ def _read_run(run: Any, where: str, budget: Dict[str, int]) -> List[Dict[str, An
         raise SarifImportError(f"the report has over {MAX_RESULTS} results")
     findings = []
     for number, result in enumerate(results, 1):
-        finding = _read_result(result, f"{where}, result {number}", rules, bases)
+        finding = _read_result(result, f"{where}, result {number}", rules, bases, tool_name == OWN_TOOL)
         if finding is not None:
             findings.append(dict(finding, tool=tool_name))
     return findings
@@ -272,7 +283,7 @@ def _uri_bases(declared: Any, where: str) -> Dict[str, str]:
 
 
 def _read_result(result: Any, where: str, rules: Tuple[Dict[str, Rule], int],
-                 bases: Dict[str, str]) -> Optional[Dict[str, Any]]:
+                 bases: Dict[str, str], own: bool) -> Optional[Dict[str, Any]]:
     if not isinstance(result, dict):
         raise SarifImportError(f"{where}: not an object")
     if _known(result.get("kind", "fail"), RESULT_KINDS, f"{where}: kind") != "fail":
@@ -292,6 +303,9 @@ def _read_result(result: Any, where: str, rules: Tuple[Dict[str, Rule], int],
     path, start_line, end_line = [_location(item, where, bases) for item in locations][0]
     rule = _rule(result, rule_ref, rule_id, rules, where)
     severity = _severity(result, rule, where)
+    properties = result.get("properties")
+    if own and isinstance(properties, dict) and isinstance(properties.get("priority"), str):
+        severity = OWN_PRIORITY_SEVERITY.get((properties["priority"], is_test_path(path)), severity)
     tags = _tags(rule, where)
     return {
         "path": path, "start_line": start_line, "end_line": end_line, "severity": severity,
@@ -357,17 +371,26 @@ def _relative_path(uri: str, where: str) -> str:
     One rule, applied to the decoded path only: percent-decode exactly once, then refuse anything that
     is not plain `/`-separated names on POSIX and Windows alike. An empty segment covers a leading `/`
     (absolute, `//host` UNC), a trailing `/` and `a//b`; a segment ending in `.` or a space covers `.`,
-    `..` and names such as `.. ` that Windows may trim into them.
+    `..` and names such as `.. ` that Windows may trim into them. A decoded path with a `%` escape left
+    keeps it as part of a name, but each further decode, up to MAX_URI_DECODES forms in all, must pass the
+    same rule, so no later decode can turn it into another kind of path (`%252e%252e`).
     """
     if BAD_PERCENT.search(uri):
         raise SarifImportError(f"{where}: the uri has a % not followed by two hex digits")
+    if "?" in uri or "#" in uri:
+        raise SarifImportError(f"{where}: the uri has a query or fragment")
     try:
         path = unquote(uri, encoding="utf-8", errors="strict")
     except UnicodeDecodeError:
         raise SarifImportError(f"{where}: the uri does not decode to UTF-8") from None
-    if UNSAFE_PATH.search(path) or any(part == "" or part.endswith((".", " ")) for part in path.split("/")):
-        raise SarifImportError(f"{where}: the uri is not a contained relative file path")
-    return path
+    name = path
+    for _ in range(MAX_URI_DECODES):
+        if UNSAFE_PATH.search(name) or any(part == "" or part.endswith((".", " ")) for part in name.split("/")):
+            break
+        if not PERCENT_ESCAPE.search(name):
+            return path
+        name = unquote(name, errors="replace")   # what one more decode would read
+    raise SarifImportError(f"{where}: the uri is not a contained relative file path")
 
 
 def _severity(result: Dict[str, Any], rule: Dict[str, Any], where: str) -> str:

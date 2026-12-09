@@ -312,6 +312,118 @@ def test_markdown_file_holds_the_summary(tmp_path, capsys):
     assert text.startswith('### sast-triage — Semgrep summary') and '**Gate: FAIL** — 3 new P1 findings:' in text
 
 
+def floor_run(root, monkeypatch, capsys, floor, *options):
+    """One scan of root under PRSEC_SEMGREP_MIN_SEVERITY=floor (None: unset): exit status, stdout, stderr, Markdown."""
+    if floor is None:
+        monkeypatch.delenv('PRSEC_SEMGREP_MIN_SEVERITY', raising=False)
+    else:
+        monkeypatch.setenv('PRSEC_SEMGREP_MIN_SEVERITY', floor)
+    summary = root.parent / 'floor-summary.md'
+    summary.unlink(missing_ok=True)
+    status = scan_repo.main([str(root), '--markdown', str(summary), *options])
+    captured = capsys.readouterr()
+    return status, captured.out, captured.err, summary.read_text()
+
+
+def floor_line(floor):
+    return (f'Severity floor {floor} (PRSEC_SEMGREP_MIN_SEVERITY): findings below {floor} were dropped before '
+            'triage, so they are not reported and cannot fail the gate.')
+
+
+# With no floor, the report and the Markdown summary are these bytes, as before the floor was named in them.
+UNSET_REPORT = '''sast-triage full scan of {root}
+Full scan: every finding counts as new (there is no diff).
+5 Python, JavaScript and TypeScript files, 41 service-owned rules.
+Skipped: .git, node_modules, vendor, dist, build, coverage, .hg, .svn, .venv, venv, __pycache__ folders and minified \
+*.min.js files.
+
+Full scan (5 files): FAILURE
+  [P1, new] server.js:2  js-dangerous-eval
+  [P1, new] tools/report.py:3  py-os-popen
+  [P2, new] routes/redirect.ts:1  js-open-redirect
+  [P2, new] test/routes.test.js:1  js-dangerous-eval
+{summary}
+'''
+UNSET_SUMMARY = '''### sast-triage — Semgrep summary
+
+**Gate: FAIL** — 2 new P1 findings:
+- `server.js:2` js-dangerous-eval
+- `tools/report.py:3` py-os-popen
+
+| Priority | New | Pre-existing |
+|---|---|---|
+| P1 | 2 | 0 |
+| P2 | 2 | 0 |
+| P3 | 0 | 0 |
+
+P1: high or critical severity in runtime code. P2: high or critical in test code, or medium in runtime code. \
+P3: everything else. New: every finding in a full scan.'''
+
+
+@pytest.mark.parametrize('floor', [None, '', ' none ', 'OFF', 'disable', 'LOW', ' low '])   # LOW drops nothing
+def test_without_a_severity_floor_the_report_and_summary_are_unchanged_and_nothing_is_warned(tmp_path, monkeypatch,
+                                                                                               capsys, floor):
+    root = project(tmp_path / 'project')
+    assert floor_run(root, monkeypatch, capsys, floor) == (
+        1, UNSET_REPORT.format(root=root, summary=UNSET_SUMMARY), '', UNSET_SUMMARY + '\n')
+
+
+@pytest.mark.parametrize('floor, shown', [('MEDIUM', 'MEDIUM'), (' medium ', 'MEDIUM'), ('WARN', 'MEDIUM'),
+                                          ('WARNING', 'MEDIUM')])
+def test_a_set_severity_floor_is_named_in_the_report_and_summary_and_changes_nothing_else(tmp_path, monkeypatch,
+                                                                                          capsys, floor, shown):
+    # The 41 service-owned rules report only high and medium findings, so a MEDIUM floor keeps every finding.
+    root = project(tmp_path / 'project')
+    status, out, err, summary = floor_run(root, monkeypatch, capsys, floor)
+    unset = UNSET_REPORT.format(root=root, summary=UNSET_SUMMARY)
+    head, tail = unset.split('\n\nFull scan (5 files)', 1)
+    assert (status, err) == (1, '')
+    assert out == f'{head}\n{floor_line(shown)}\n\nFull scan (5 files){tail}'
+    assert summary == f'{UNSET_SUMMARY}\n\n{floor_line(shown)}\n'
+    assert floor_run(root, monkeypatch, capsys, floor, '--json')[1:3] == floor_run(root, monkeypatch, capsys, None,
+                                                                                    '--json')[1:3]
+
+
+def test_a_critical_floor_that_drops_every_finding_says_so_where_the_passing_gate_is_shown(tmp_path, monkeypatch,
+                                                                                            capsys):
+    root = project(tmp_path / 'project')
+    for floor in ('CRITICAL', 'blocker'):
+        status, out, err, summary = floor_run(root, monkeypatch, capsys, floor)
+        assert (status, err) == (0, '')
+        assert f'\n{floor_line("CRITICAL")}\n\nFull scan (5 files): SUCCESS\n' in out and '[P' not in out
+        assert '**Gate: PASS**' in summary and summary.endswith(f'\n\n{floor_line("CRITICAL")}\n')
+
+
+@pytest.mark.parametrize('floor', ['INFO', 'infoo', ' critcal ', 'P1', '0'])
+def test_a_floor_that_is_no_severity_is_warned_on_one_line_and_still_counts_as_low(tmp_path, monkeypatch, capsys,
+                                                                                    floor):
+    root = project(tmp_path / 'project')
+    status, out, err, summary = floor_run(root, monkeypatch, capsys, floor)
+    low = floor_run(root, monkeypatch, capsys, 'LOW')   # the same as no floor, apart from the warning
+    assert err == (f'warning: PRSEC_SEMGREP_MIN_SEVERITY={floor.strip()!r} is not a severity, so the floor falls '
+                   'back to LOW and every finding is kept.\n')
+    assert (status, out, summary) == (low[0], low[1], low[3])
+    json_run = floor_run(root, monkeypatch, capsys, floor, '--json')
+    assert json_run[1:3] == (floor_run(root, monkeypatch, capsys, None, '--json')[1], err)
+
+
+def test_the_severity_floor_is_named_for_a_base_scan_and_never_for_imported_reports(tmp_path, monkeypatch, capsys):
+    root = repository(tmp_path)
+    monkeypatch.setenv('PRSEC_SEMGREP_MIN_SEVERITY', 'HIGH')
+    assert scan_repo.main([str(root), '--base', 'main']) == 1
+    out = capsys.readouterr().out
+    assert f'\n{floor_line("HIGH")}\n\nChanges since main (' in out
+    report = tmp_path / 'report.sarif'
+    monkeypatch.delenv('PRSEC_SEMGREP_MIN_SEVERITY')
+    assert scan_repo.main([str(root), '--sarif', str(report)]) == 1
+    capsys.readouterr()
+    for floor in ('HIGH', 'infoo'):   # the floor applies to scans only, so an import neither names it nor warns
+        monkeypatch.setenv('PRSEC_SEMGREP_MIN_SEVERITY', floor)
+        assert scan_repo.main([str(root), '--import-sarif', str(report)]) == 1
+        captured = capsys.readouterr()
+        assert 'Severity floor' not in captured.out and captured.err == ''
+
+
 def test_base_keeps_a_new_finding_that_shares_its_first_line_and_cwe_with_a_pre_existing_one(tmp_path, capsys):
     project(tmp_path, {'app.js': 'const run = (a) => eval(a) || new Function("x",\n"return 1");'})
     git(tmp_path, 'init', '-q', '-b', 'main')
@@ -2472,6 +2584,52 @@ def test_import_exits_0_for_a_complete_clean_report(tmp_path, capsys):
     out = capsys.readouterr().out
     assert 'sast-triage import of 1 SARIF report for' in out and 'Imported reports, full: FAILURE' in out
     assert '  [P1, new] src/server.js:12  example.js-cross-site-scripting' in out
+
+
+def committed(root, base, head):
+    """A repository whose main branch has the files `base`, then a feature branch that writes the files `head`."""
+    project(root, base)
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'base')
+    git(root, 'switch', '-q', '-c', 'feature')
+    project(root, head)
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'feature')
+    return root
+
+
+@pytest.mark.parametrize('name', [
+    '%61pp.py',              # decoded once more, the name of the unchanged app.py
+    'a%20b.py', '%2561pp.py', '100%.py', 'a#b.py', 'a?b.py', '%23.py', 'a b.py', 'caf\u00e9.py',
+    "q(1)+[x]@a;b,c=d&e$f!g'.py",
+])
+def test_a_file_name_with_a_percent_escape_keeps_its_finding_when_the_sarif_is_imported_again(tmp_path, capsys, name):
+    root = committed(tmp_path / 'project', {'app.py': 'print(1)'}, {name: 'eval(x)'})
+    out = tmp_path / 'out.sarif'
+    assert scan_repo.main([str(root), '--base', 'main', '--sarif', str(out), '--json']) == 1
+    scanned = labels(capsys)[1]
+    assert scanned == [('P1', True, name, 1, 'py-dangerous-eval')]
+    assert imported(root, '--base', 'main', reports=[out.read_bytes()], base_reports=[sarif()]) == 1
+    report, found = labels(capsys)
+    assert found == scanned and report['findings_left_out'] == 0
+    artifact = json.loads(out.read_text())['runs'][0]['results'][0]['locations'][0]['physicalLocation']['artifactLocation']
+    assert re.fullmatch(r"(?:[A-Za-z0-9._~/!$&'()*+,;=@-]|%[0-9A-F]{2})+", artifact['uri'])   # RFC 3986, no `:`
+
+
+def test_sast_triage_sarif_imported_again_keeps_each_finding_s_priority(tmp_path, capsys):
+    # A pre-existing P1 is exported at level note; read back as a full scan it is a new P1, as a full scan has it.
+    root = committed(tmp_path / 'project', {'main.py': "eval(x)\nprint('ok')"},
+                     {'main.py': "eval(x)\nprint('changed')"})
+    out = tmp_path / 'out.sarif'
+    assert scan_repo.main([str(root), '--base', 'main', '--sarif', str(out), '--json']) == 0
+    assert labels(capsys)[1] == [('P1', False, 'main.py', 1, 'py-dangerous-eval')]
+    assert [r['level'] for r in json.loads(out.read_text())['runs'][0]['results']] == ['note']
+    assert scan_repo.main([str(root), '--json']) == 1
+    full = labels(capsys)[1]
+    assert full == [('P1', True, 'main.py', 1, 'py-dangerous-eval')]
+    assert imported(root, reports=[out.read_bytes()]) == 1
+    assert labels(capsys)[1] == full
 
 
 def changed_repository(tmp_path):

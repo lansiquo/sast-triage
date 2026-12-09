@@ -926,6 +926,34 @@ def test_a_store_written_by_schema_version_1_code_migrates_forward(tmp_path):
     assert decisions(str(store), 'acme/web', SCOPE, False, [lib], now=DAY[4])[0] is None
 
 
+@pytest.mark.parametrize('change, baseline', [
+    (None, 1),                                                          # the row as --adopt-baseline writes it
+    ('UPDATE runs SET complete = 0', None),                             # an incomplete run
+    ("UPDATE runs SET scope = 'scan, rules other'", None),              # a run of another scope
+    ("UPDATE runs SET repository = 'acme/api'", None),                  # another repository's run
+    ('UPDATE runs SET recorded_schema = 1', None),                      # a run that did not keep its findings
+])
+def test_a_stored_baseline_decides_only_for_a_run_that_could_be_adopted(tmp_path, clock, capsys, change, baseline):
+    root = work_tree(tmp_path / 'repo', {'app.py': 'eval(data)'})
+    store = tmp_path / 'findings.db'
+    status, report = scan_json(root, store, capsys)
+    unadopted = (status, [(f['path'], f['new'], 'baseline_run' in f) for f in report['findings']])
+    assert unadopted == (1, [('app.py', True, False)])
+    with closing(sqlite3.connect(store)) as db:
+        scope = db.execute('SELECT scope FROM runs WHERE id = 1').fetchone()[0]
+        db.execute("INSERT INTO baselines (repository, scope, run_id, actor, adopted_at) VALUES ('acme/web', ?, 1, "
+                   "'bob', ?)", (scope, stamp(DAY[1])))
+        if change:
+            db.execute(change + ' WHERE id = 1')
+        db.commit()
+    status, report = scan_json(root, store, capsys)
+    if baseline:
+        assert status == 0 and [f['baseline_run'] for f in report['findings']] == [1]
+    else:   # the next full scan exits as it would with no baseline
+        assert (status, [(f['path'], f['new'], 'baseline_run' in f) for f in report['findings']]) == unadopted
+        assert 'baseline' not in report['scan']
+
+
 @pytest.mark.parametrize('count', [0, 1])
 @pytest.mark.parametrize('migrated', [False, True])
 @pytest.mark.parametrize('when', [DAY[0], DAY[2]])

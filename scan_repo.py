@@ -27,12 +27,13 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from analyzers.finding_store import (MAX_ACCEPT_DAYS, StoreError, accept_risk, adopt_baseline, open_findings,
                                      record_run, revoke_risk)
 from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, _severity_floor,
-                                      add_fingerprints, ascii_name, is_utf8_name, run_semgrep, summarize_findings,
-                                      to_github_annotations)
+                                      _unknown_severity_floor, add_fingerprints, ascii_name, is_utf8_name, run_semgrep,
+                                      summarize_findings, to_github_annotations)
 from analyzers.sarif_import import MAX_BYTES as SARIF_MAX_BYTES, SarifImportError, load_report
 from analyzers.triage import (NOT_IN_BASE, PRIORITY_ORDER, ChangedLines, added_lines, gate, is_source_path,
                               is_test_path, label)
@@ -578,6 +579,10 @@ def markdown(findings, base=None, baseline=None):
 
 # Check Run annotation level (analyzers.semgrep_runner) -> SARIF result level.
 SARIF_LEVEL = {'failure': 'error', 'warning': 'warning', 'notice': 'note'}
+# Written as they are in a SARIF uri: RFC 3986's path characters except `:`, which in a first segment reads as a
+# scheme. Every other character, `%`, `?`, `#`, a space and non-ASCII included, is percent-encoded, so decoding
+# the uri once gives the path.
+URI_PATH_SAFE = "/!$&'()*+,;=@"
 
 
 def sarif_document(findings):
@@ -595,7 +600,7 @@ def sarif_document(findings):
             'level': SARIF_LEVEL[_annotation_level(f)],
             'message': {'text': f.get('message') or f.get('title') or f['rule_id']},
             'locations': [{'physicalLocation': {
-                'artifactLocation': {'uri': f['path']},
+                'artifactLocation': {'uri': quote(f['path'], safe=URI_PATH_SAFE)},
                 'region': {'startLine': f['start_line'], 'endLine': f['end_line']}}}],
             'properties': {'priority': f['priority'], 'new': f['new'],
                            'new_because': f['new_because'], 'cwe': f.get('cwe')},
@@ -912,6 +917,14 @@ def skipped_note(skipped):
     return f'\n\nSkipped changed files (dependency or tool folders, or minified): {shown}{more}.'
 
 
+def floor_note(args):
+    """For the report and the Markdown summary: the PRSEC_SEMGREP_MIN_SEVERITY floor that dropped findings below it
+    in a scan, or '' when there is none or it is LOW, the lowest severity, which drops nothing."""
+    floor = None if args.import_sarif else _severity_floor(os.getenv('PRSEC_SEMGREP_MIN_SEVERITY'))
+    return (f'Severity floor {floor} (PRSEC_SEMGREP_MIN_SEVERITY): findings below {floor} were dropped before triage, '
+            'so they are not reported and cannot fail the gate.') if floor not in (None, 'LOW') else ''
+
+
 MAX_ACTOR, MAX_REASON = 100, 500   # characters in --actor and --reason
 # The options that scan, which a store action (--accept-risk, --revoke-risk, --adopt-baseline, --list-findings)
 # does not.
@@ -1135,6 +1148,10 @@ def scanned(args):
     Returns the result for write_outputs() and print_report(), or ERROR.
     """
     root, previous, skipped, left_out = args.root, {}, [], []
+    floor = os.getenv('PRSEC_SEMGREP_MIN_SEVERITY')
+    if _unknown_severity_floor(floor):
+        print(log_safe(f'warning: PRSEC_SEMGREP_MIN_SEVERITY={floor.strip()!r} is not a severity, so the floor falls '
+                       'back to LOW and every finding is kept.'), file=sys.stderr)
     if args.base:
         try:
             changed, previous, skipped = changes_since(root, args.base)
@@ -1424,6 +1441,8 @@ def write_outputs(args, result):
     """
     findings, skipped, left_out = result['findings'], result['skipped'], result['left_out']
     note = f'\n\nSkipped: {skipped_paths(left_out, code=True)}.' if left_out else ''
+    floor = floor_note(args)
+    note += f'\n\n{floor}' if floor else ''
     reports = [('SARIF', 'sarif', '.sarif_', lambda: json.dumps(sarif_document(findings), indent=2) + '\n'),
                ('Markdown', 'markdown', '.markdown_', lambda: markdown(findings, args.base, result.get('baseline'))
                 + skipped_note(skipped) + note + '\n')]   # SARIF files are private (mode 0600), as they always were
@@ -1525,6 +1544,9 @@ def print_report(args, result):
         print(log_safe(f'Skipped changed files: {", ".join(skipped)}'))
     if left_out:
         print(log_safe(f'Skipped: {skipped_paths(left_out)}.'))
+    floor = floor_note(args)
+    if floor:
+        print(floor)
     if files or args.import_sarif:
         print_summary(title, findings, result['conclusion'], args.base, result.get('baseline'))
     else:
