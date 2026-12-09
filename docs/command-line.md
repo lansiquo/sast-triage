@@ -51,8 +51,12 @@ of the output.
 
 **SARIF.** The file has one result per finding, in the same order as `--json`. Each result has the
 finding's rule ID, path, lines, fingerprint, priority, new or pre-existing label and CWE, so GitHub code
-scanning and other SARIF tools can read it. It is written only when the scan issues a result (exit status
-0 or 1). A scan that stops with exit status 2 writes nothing and leaves an existing file untouched.
+scanning and other SARIF tools can read it. Each character of a path that a URI path does not allow as it
+is, such as `%`, `?`, `#`, a space or a non-ASCII letter, is percent-encoded in the result's `uri`, so a
+reader that decodes the URI once gets the file's own name, and `--import-sarif` reads the file back with the
+same findings and priorities ([severity of imported reports](triage.md#severity)). It is written only when
+the scan issues a result (exit status 0 or 1). A scan that stops with exit status 2 writes nothing and
+leaves an existing file untouched.
 
 **Annotations.** At most 200 commands are printed, P1 first. GitHub itself
 [currently shows](https://github.com/actions/toolkit/blob/main/docs/problem-matchers.md#limitations) no

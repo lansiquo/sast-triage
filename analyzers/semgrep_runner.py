@@ -550,11 +550,20 @@ def _local_ruleset(config: Optional[str], repo_root: str) -> str:
 
 def _parse_json_or_raise(stdout: str) -> Dict[str, Any]:
     try:
-        return json.loads(stdout or "{}")
+        return json.loads(stdout or "{}", object_pairs_hook=_unique_keys)
     except (json.JSONDecodeError, RecursionError) as e:   # not JSON, or nested past the parser's own limit
         sample = (stdout or "").strip()[:800]
         reason = "Scanner output is nested too deeply" if isinstance(e, RecursionError) else str(e)
         raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout=sample, stderr=reason)
+
+
+def _unique_keys(pairs):
+    """An object of the scanner's output. A repeated key is refused: the reader would see only one of its values."""
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout="",
+                                     stderr="Scanner output repeats a key")
+    return data
 
 
 def _validate_results(results, cmd):

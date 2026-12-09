@@ -2568,6 +2568,52 @@ def test_import_exits_0_for_a_complete_clean_report(tmp_path, capsys):
     assert '  [P1, new] src/server.js:12  example.js-cross-site-scripting' in out
 
 
+def committed(root, base, head):
+    """A repository whose main branch has the files `base`, then a feature branch that writes the files `head`."""
+    project(root, base)
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'base')
+    git(root, 'switch', '-q', '-c', 'feature')
+    project(root, head)
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'feature')
+    return root
+
+
+@pytest.mark.parametrize('name', [
+    '%61pp.py',              # decoded once more, the name of the unchanged app.py
+    'a%20b.py', '%2561pp.py', '100%.py', 'a#b.py', 'a?b.py', '%23.py', 'a b.py', 'caf\u00e9.py',
+    "q(1)+[x]@a;b,c=d&e$f!g'.py",
+])
+def test_a_file_name_with_a_percent_escape_keeps_its_finding_when_the_sarif_is_imported_again(tmp_path, capsys, name):
+    root = committed(tmp_path / 'project', {'app.py': 'print(1)'}, {name: 'eval(x)'})
+    out = tmp_path / 'out.sarif'
+    assert scan_repo.main([str(root), '--base', 'main', '--sarif', str(out), '--json']) == 1
+    scanned = labels(capsys)[1]
+    assert scanned == [('P1', True, name, 1, 'py-dangerous-eval')]
+    assert imported(root, '--base', 'main', reports=[out.read_bytes()], base_reports=[sarif()]) == 1
+    report, found = labels(capsys)
+    assert found == scanned and report['findings_left_out'] == 0
+    artifact = json.loads(out.read_text())['runs'][0]['results'][0]['locations'][0]['physicalLocation']['artifactLocation']
+    assert re.fullmatch(r"(?:[A-Za-z0-9._~/!$&'()*+,;=@-]|%[0-9A-F]{2})+", artifact['uri'])   # RFC 3986, no `:`
+
+
+def test_sast_triage_sarif_imported_again_keeps_each_finding_s_priority(tmp_path, capsys):
+    # A pre-existing P1 is exported at level note; read back as a full scan it is a new P1, as a full scan has it.
+    root = committed(tmp_path / 'project', {'main.py': "eval(x)\nprint('ok')"},
+                     {'main.py': "eval(x)\nprint('changed')"})
+    out = tmp_path / 'out.sarif'
+    assert scan_repo.main([str(root), '--base', 'main', '--sarif', str(out), '--json']) == 0
+    assert labels(capsys)[1] == [('P1', False, 'main.py', 1, 'py-dangerous-eval')]
+    assert [r['level'] for r in json.loads(out.read_text())['runs'][0]['results']] == ['note']
+    assert scan_repo.main([str(root), '--json']) == 1
+    full = labels(capsys)[1]
+    assert full == [('P1', True, 'main.py', 1, 'py-dangerous-eval')]
+    assert imported(root, reports=[out.read_bytes()]) == 1
+    assert labels(capsys)[1] == full
+
+
 def changed_repository(tmp_path):
     """main has app.js with a risk on line 2 and an unchanged lib.js; the feature branch adds line 1 to app.js."""
     root = project(tmp_path / 'project', {'app.js': 'run(a)\neval(b)\nok()', 'lib.js': 'eval(c)'})

@@ -258,9 +258,9 @@ PATH_REFUSED = [
     "\\x.js", "\\\\server\\share\\x.js", "\\\\?\\C:\\x.js", "C:\\x.js", "a\\x.js", "..\\x.js",
     # NUL, controls, terminal escapes and bidirectional formatting.
     "x.js\x00", "x\x1b[31m.js", "x\x7f.js", "x\x9b.js", "x\u202e.js", "x\n.js", "x\t.js",
-    # Queries and fragments.
-    "x.js?raw=1", "x.js#L1",
 ]
+# A query or fragment, as written: percent-encoded, `?` and `#` are part of a name.
+URI_QUERY_OR_FRAGMENT = ["x.js?raw=1", "x.js#L1", "a/b?.js", "%3F/x.js#"]
 
 
 def encoded_once(path):
@@ -268,8 +268,10 @@ def encoded_once(path):
     return [quote(path, safe=""), "".join(f"%{byte:02X}" for byte in path.encode())]
 
 
-URI_REFUSED = URI_UNDECODABLE + [
-    form for path in PATH_REFUSED for once in encoded_once(path) for form in (path, once, quote(once, safe=""))]
+URI_REFUSED = URI_UNDECODABLE + URI_QUERY_OR_FRAGMENT + [
+    form for path in PATH_REFUSED for once in encoded_once(path) for form in (path, once, quote(once, safe=""))] + [
+    "%25252e%25252e/x.js",                     # `..` on the third decode
+    "%2525252525252561.py"]                    # a % escape still left after five forms
 
 
 @pytest.mark.parametrize("uri", URI_REFUSED)
@@ -294,6 +296,12 @@ URI_ACCEPTED = [
     ("src%2Fserver.js", "src/server.js", "%SRCROOT%"),             # an encoded slash is a slash
     ("%73%72%63/server.js", "src/server.js", "%SRCROOT%"),         # every character encoded
     ("100%25.js", "100%.js", "%SRCROOT%"),                         # a literal % that cannot decode again
+    ("%2561pp.py", "%61pp.py", "%SRCROOT%"),                       # a literal escape a second decode keeps plain
+    ("a%2520b.py", "a%20b.py", "%SRCROOT%"),
+    ("%252561pp.py", "%2561pp.py", "%SRCROOT%"),                   # plain on the third decode too
+    ("x.js%3Fraw=1", "x.js?raw=1", "%SRCROOT%"),                   # an encoded `?` or `#` is part of a name
+    ("x.js%23L1", "x.js#L1", "%SRCROOT%"),
+    ("a%2523b.py", "a%23b.py", "%SRCROOT%"),
     ("..x/y..js", "..x/y..js", "%SRCROOT%"),
     (".github/x.yml", ".github/x.yml", "%SRCROOT%"),
     ("~/x.js", "~/x.js", "%SRCROOT%"),
@@ -429,7 +437,8 @@ def test_parsing_time_is_linear_in_input_size():
 
 def test_pathological_uris_and_messages_are_read_in_linear_time():
     start = time.perf_counter()
-    for change in (with_uri("%2" * 30_000), with_uri("a/" * 30_000), with_result(message={"text": "\u202e" * 60_000})):
+    for change in (with_uri("%2" * 30_000), with_uri("a/" * 30_000), with_uri("%25" * 20_000 + "2e"),
+                   with_result(message={"text": "\u202e" * 60_000})):
         with pytest.raises(SarifImportError):
             load(semgrep_with(change))
     assert time.perf_counter() - start < 5
@@ -482,6 +491,43 @@ LEVELS = [
     ("note", "error", "LOW"), ("error", "note", "HIGH"),    # the result's level wins over the rule's
     (None, None, "MEDIUM"),                                 # SARIF's default level is warning
 ]
+
+
+MISSING = object()
+OWN_PRIORITIES = [
+    # (tool, path, properties, severity, priority): sast-triage's own priority decides; else the level (note)
+    ("sast-triage", "src/server.js", {"priority": "P1"}, "HIGH", "P1"),
+    ("sast-triage", "src/server.js", {"priority": "P2"}, "MEDIUM", "P2"),
+    ("sast-triage", "__tests__/server.test.js", {"priority": "P2"}, "HIGH", "P2"),
+    ("sast-triage", "src/server.js", {"priority": "P3"}, "LOW", "P3"),
+    ("sast-triage", "__tests__/server.test.js", {"priority": "P1"}, "LOW", "P3"),   # no P1 in test code
+    ("sast-triage", "src/server.js", {"priority": "p1"}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", {"priority": "P0"}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", {"priority": " P1"}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", {"priority": 1}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", {"priority": None}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", {"priority": ["P1"]}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", {}, "LOW", "P3"),
+    ("sast-triage", "src/server.js", "P1", "LOW", "P3"),
+    ("sast-triage", "src/server.js", MISSING, "LOW", "P3"),
+    ("Semgrep OSS", "src/server.js", {"priority": "P1"}, "LOW", "P3"),             # another tool's property
+    ("sast-triage ", "src/server.js", {"priority": "P1"}, "LOW", "P3"),
+]
+
+
+@pytest.mark.parametrize("tool, path, properties, severity, rank", OWN_PRIORITIES)
+def test_a_sast_triage_report_keeps_its_own_priority(tool, path, properties, severity, rank):
+    def change(document):
+        document["runs"][0]["tool"]["driver"]["name"] = tool
+        with_uri(path)(document)
+        result = first_result(document)
+        result["level"] = "note"
+        result.pop("properties", None)
+        if properties is not MISSING:
+            result["properties"] = properties
+    found = load(semgrep_with(change))[0]
+    assert found["severity"] == severity
+    assert triage([found], {path: set()})[0]["priority"] == rank
 
 
 @pytest.mark.parametrize("result_level, rule_level, severity", LEVELS)

@@ -125,9 +125,13 @@ malformed.
 - No colon, which refuses every scheme (`file:`, `https:`), Windows drive (`C:/x.js`), drive-relative
   path (`C:x.js`) and file stream.
 - No backslash, which refuses Windows separators, rooted paths and UNC paths (`\\server\share`).
-- No `?` or `#`, and no control, terminal escape or bidirectional formatting character.
-- No `%` followed by two hex digits after decoding, so a path encoded twice (`%252e%252e`) is refused
-  rather than read as a name that a second decode would turn into `..`.
+- No `?` or `#` as written in the `uri`, which would start a query or fragment. Percent-encoded, either is
+  part of a name.
+- No control, terminal escape or bidirectional formatting character.
+- A `%` followed by two hex digits after decoding is part of the name, but the path must also pass these
+  same checks as each further decode would read it, up to five forms in all, and have no such `%` left in
+  the last. So a path encoded twice (`%252e%252e`) is refused rather than read as a name that a second
+  decode would turn into `..`.
 - `uriBaseId` is missing or `%SRCROOT%`, the repository root whatever path the report declares for it, or
   another name declared in the run's `originalUriBaseIds` with a relative `uri` ending in `/` that passes
   the same checks and is based on nothing or on `%SRCROOT%`. Any other value, `null` included, is malformed.
@@ -176,6 +180,12 @@ and INFO is `note`, so an imported Semgrep finding gets the severity its own sca
 Any other level, including `ERROR` in capitals, `null`, a number or a list, is malformed. So a Semgrep
 rule at level `error` and a CodeQL rule with `security-severity` 7.8 are both HIGH, and both are P1 in
 runtime code.
+
+sast-triage's own SARIF file (`--sarif`, a run whose `tool.driver.name` is `sast-triage`) keeps each
+finding's priority in the result's `properties.priority`, and its level only says how to show the finding:
+a pre-existing P1 is a `note`. Read back, that priority decides: P1 is HIGH in runtime code, P2 is HIGH in
+test code and MEDIUM in runtime code, and P3 is LOW, so each finding gets the priority it was written
+with. A missing priority, any other value, and a P1 in test code leave the level to decide as above.
 
 ### Limits
 

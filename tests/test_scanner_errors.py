@@ -66,6 +66,23 @@ def test_timeouts_and_untrustworthy_output_are_scanner_errors(tmp_path, monkeypa
 
 
 
+@pytest.mark.parametrize('output', [
+    '{"results": [], "errors": [{"type": "ParseError"}], "errors": [], "paths": {"scanned": ["main.py"]}}',
+    '{"results": [], "errors": [], "paths": {"scanned": ["other.py"]}, "paths": {"scanned": ["main.py"]}}',
+    '{"results": [], "errors": [], "paths": {"scanned": ["other.py"], "scanned": ["main.py"]}}',
+    '{"results": [{"check_id": "trusted-rule"}], "results": [], "errors": [], "paths": {"scanned": ["main.py"]}}',
+])
+def test_scanner_output_that_repeats_a_key_is_a_scanner_error(tmp_path, monkeypatch, capsys, output):
+    # Python keeps a repeated key's last value, so the earlier error, finding or coverage would go unseen.
+    (tmp_path / 'main.py').write_text('print(1)\n')
+    monkeypatch.setattr(runner, '_ensure_semgrep_available', lambda: '/fake/semgrep')
+    monkeypatch.setattr(runner, '_bounded_container_run', lambda *a, **k: subprocess.CompletedProcess([], 0, output, ''))
+    assert scan_repo.main([str(tmp_path), '--json']) == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err.startswith('error: scan incomplete, no result issued.\n')
+    assert 'Scanner output repeats a key' in captured.err
+
+
 @pytest.mark.parametrize('depth', [1_000, 5_000])
 def test_scanner_output_nested_past_the_parser_is_a_scanner_error(tmp_path, monkeypatch, capsys, depth):
     output = '{"results": ' + '[' * depth + ']' * depth + ', "errors": [], "paths": {"scanned": ["main.py"]}}'
