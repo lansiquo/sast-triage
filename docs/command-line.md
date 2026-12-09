@@ -27,7 +27,7 @@ scan_repo.py DIRECTORY --store FILE --repository NAME (--accept-risk FINDING --u
 | `--base REF` | Scans only the files changed since the merge base of `REF` and `HEAD`, and labels each finding as for a pull request: see [How triage works](triage.md) |
 | `--json` | Prints the result as JSON instead of the report |
 | `--markdown FILE` | Also writes the Markdown summary to `FILE`. It is written only when the scan issues a result (exit status 0 or 1): a scan that stops with exit status 2 creates no file and leaves an existing file with its old content, apart from the cases under [Exit codes](#exit-codes) |
-| `--timeout SECONDS` | Limits the scan (default: 300 seconds) |
+| `--timeout SECONDS` | Limits each Semgrep run, and separately all the rest of the run's work, to `SECONDS` (default: 300): see [Time limit](#time-limit) |
 | `--sarif FILE` | Also writes the findings as a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/) file |
 | `--import-sarif FILE` | Triages the findings of a SARIF report instead of scanning: see [Imported reports](#imported-reports). Repeat it for several reports |
 | `--base-sarif FILE` | With `--import-sarif` and `--base`, a report of the base version. Repeat it for several reports |
@@ -51,8 +51,12 @@ of the output.
 
 **SARIF.** The file has one result per finding, in the same order as `--json`. Each result has the
 finding's rule ID, path, lines, fingerprint, priority, new or pre-existing label and CWE, so GitHub code
-scanning and other SARIF tools can read it. It is written only when the scan issues a result (exit status
-0 or 1). A scan that stops with exit status 2 writes nothing and leaves an existing file untouched.
+scanning and other SARIF tools can read it. Each character of a path that a URI path does not allow as it
+is, such as `%`, `?`, `#`, a space or a non-ASCII letter, is percent-encoded in the result's `uri`, so a
+reader that decodes the URI once gets the file's own name, and `--import-sarif` reads the file back with the
+same findings and priorities ([severity of imported reports](triage.md#severity)). It is written only when
+the scan issues a result (exit status 0 or 1). A scan that stops with exit status 2 writes nothing and
+leaves an existing file untouched.
 
 **Annotations.** At most 200 commands are printed, P1 first. GitHub itself
 [currently shows](https://github.com/actions/toolkit/blob/main/docs/problem-matchers.md#limitations) no
@@ -73,7 +77,7 @@ escaped so that a file name can't add a command of its own;
 
 `--import-sarif FILE` reads a SARIF 2.1.0 report from Semgrep (`semgrep --sarif`) or CodeQL and gives
 its findings the same new or pre-existing labels, P1 to P3 priorities, gate and exit status as a scan.
-Nothing is scanned, and `--timeout` is not used.
+Nothing is scanned; `--timeout` limits reading the reports and labelling their findings.
 
 ```bash
 scan_repo.py . --import-sarif semgrep.sarif --import-sarif codeql.sarif                        # every finding is new
@@ -94,6 +98,16 @@ scan_repo.py . --import-sarif head.sarif --base origin/main --base-sarif base.sa
   [Imported SARIF reports](triage.md#imported-sarif-reports). Reports that name different repositories in
   `versionControlProvenance` are refused.
 - `--json` adds `reports`, `base_reports` and `findings_left_out`, and gives `rules` as `null`.
+
+## Time limit
+
+`--timeout SECONDS` (default: 300) limits each Semgrep run. It also limits, together, all the rest of the
+run's work: reading `--import-sarif` and `--base-sarif` reports, listing the files and the changes since
+`--base`, reading base versions, fingerprinting and labelling the findings. Each git command it runs also
+stops after 120 seconds. A run that takes longer than `--timeout` stops with exit status 2 and one line,
+`error: the run took longer than --timeout SECONDS seconds, no result issued.`, and writes no file and
+nothing to the store. The limit needs the interval timers of Linux and macOS; a `--timeout` of 0 or less
+sets none.
 
 ## Skipped files
 
@@ -153,7 +167,7 @@ it.
 |---|---|
 | 0 | The gate passes: no new P1 finding, or nothing to scan |
 | 1 | The gate fails: at least one new P1 finding |
-| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, a `--markdown` or `--sarif` destination that can't be written, a `--store` that can't be used or refuses a decision (see [Finding store](store.md#failures)), or with `--import-sarif`: a report that is not a regular file, is over 16 MiB or is malformed, reports that name different repositories, `--base` without `--base-sarif`, or a finding in a file that is missing, a symbolic link or over 1 MiB |
+| 2 | Usage, git or scanner error, such as a missing directory, a `--timeout` that is not a whole number, `--github-annotations` with `--json`, a `--base` ref that is not a commit in the checkout, has no merge base with `HEAD` (the error says what to fetch) or names more than one ref, a changed source file that is a symbolic link or can't be checked (such as a name too long for the file system) with `--base`, a folder that can't be read, an incomplete scan, a run that takes longer than `--timeout`, a `--markdown`, `--sarif` or `--store` file that is a symbolic link, is reached through one in `DIRECTORY`, is not a regular file or has another name in `DIRECTORY` (a hard link), a `--markdown` or `--sarif` destination that can't be written or is the `--store` file, an input report, a file the run reads or the other output, a `--store` that can't be used or refuses a decision (see [Finding store](store.md#failures)), or with `--import-sarif`: a report that is not a regular file, is over 16 MiB or is malformed, reports that name different repositories, `--base` without `--base-sarif`, or a finding in a file that is missing, a symbolic link or over 1 MiB |
 
 With exit status 2 no result is issued:
 
@@ -161,13 +175,50 @@ With exit status 2 no result is issued:
 - No `--markdown` or `--sarif` file is created, and an existing one keeps its old content.
 - The Action adds no summary.
 
-The SARIF file is renamed into place after the Markdown file is written. If that rename fails, for example
-because the destination is another user's file in a sticky folder such as `/tmp`, the Markdown file is
-removed if the scan created it, or its old content is written back.
+Before any work, a `--markdown` or `--sarif` file is refused, with exit status 2 and one line, when it is
+the `--store` file, an `--import-sarif` or `--base-sarif` report, the other output, a file in `DIRECTORY`'s
+`.git` folder or a Python, JavaScript or TypeScript file under `DIRECTORY`; with `--import-sarif`, also a
+file a report names. Files are compared by their real paths and by identity (device and inode), so another
+spelling or a hard link is the same file. Nothing is written and the store is unchanged.
 
-One case is not undone. If the scan can't read the existing Markdown file (no read permission, or not a
-regular file, such as `/dev/stdout`), or removing a new one or writing the old content back fails, the
-Markdown destination is left changed, and a second `error:` line names it.
+The same check refuses a `--markdown`, `--sarif` or `--store` file that:
 
-Apart from that, a Markdown file whose own write fails partway, for example on a full disk, can be left
-partly written. The SARIF file is then not changed.
+- is a symbolic link, whatever it leads to, and also when it leads nowhere: no file is created through it;
+- is reached through a folder that is a symbolic link in `DIRECTORY`, the tree being scanned. A folder link
+  outside `DIRECTORY`, such as `/tmp` on macOS, is the operator's own and is followed;
+- is not a regular file, such as `/dev/stdout`, a named pipe or a device: the error says `not a regular file`;
+- has another name in `DIRECTORY` (a hard link to a file there).
+
+A `--store` whose SQLite journal name (the store's name with `-journal`, `-wal` or `-shm` added) is a
+symbolic link is refused too. A new store is created with mode 0600, and SQLite gives its journal the
+store's permissions.
+
+Both files are written whole to a temporary file beside the destination, as named, then renamed onto that
+name, so a write that fails partway, for example on a full disk, leaves the old file as it was and no
+temporary file. The temporary has one name for each destination, so a run that is killed while writing
+leaves at most one, and the next run to that destination removes it first. A new SARIF file has mode 0600,
+and an existing one is replaced by one with mode 0600. A new Markdown file has mode 0666 less the umask,
+and an existing one keeps its mode. The Markdown file is renamed into place first, then the SARIF file. If that rename fails, for example because the destination is another user's file in a sticky
+folder such as `/tmp`, the Markdown file is removed if the scan created it, or its old content is written
+back.
+
+Each file is written only into the folder that was checked. Before any work, the run opens the
+destination's folder one name at a time from `/`, each relative to the one before and never through a
+link, and keeps that folder open until it ends. The temporary file is created, written, synced and renamed
+onto the destination through that open folder, never by its path. Just before the rename, the run checks
+again through the same open folder that the folder's path still leads to it without a link, and that the
+destination is still the file it checked, or still absent. If not, it stops with exit status 2 and one
+line, such as `error: --sarif FILE is in a folder that changed during the run, no result issued.`, and
+writes nothing. What is not guaranteed: a folder swapped after that last check still gets the file, but in
+the folder that was checked, not where its path now leads; and another program that can write in the
+destination's folder can still change the file after the run. Writing through an open folder needs Linux
+or macOS. Where it is not available, such as on Windows, a `--markdown`, `--sarif` or `--store` file is
+refused before any work with exit status 2 and one line.
+
+A destination that can't be written, such as one in a missing folder, a folder or a name that is too
+long, stops the run with one line, `error: could not write the SARIF file FILE: REASON, no result issued.`
+(or the Markdown file), and neither file is created or changed.
+
+One case is not undone. If the scan can't read the existing Markdown file (no read permission), or
+removing a new one or writing the old content back fails, the Markdown destination is left changed, and a
+second `error:` line names it.

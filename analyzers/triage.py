@@ -6,6 +6,7 @@ function: no network, no files, no scanner calls.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections import Counter
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -222,11 +223,25 @@ def needs_base(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[i
     has nothing to label. Only the files returned here need their base version scanned.
     """
     paths = set()
+    ordered = sorted_lines(changed)
     for f in findings:
-        lines = changed.get(f["path"])
-        if lines is not None and not any(n in lines for n in range(f["start_line"], f["end_line"] + 1)):
+        lines = ordered.get(f["path"])
+        if lines is not None and not touches(lines, f["start_line"], f["end_line"]):
             paths.add(f["path"])
     return sorted(paths)
+
+
+def sorted_lines(changed: Dict[str, Optional[Set[int]]]) -> Dict[str, List[int]]:
+    """Each file's changed lines, sorted, for touches(); a file whose changes are unknown (None) is left out."""
+    return {path: sorted(lines) for path, lines in changed.items() if lines is not None}
+
+
+def touches(lines: List[int], start: int, end: int) -> bool:
+    """Whether a finding on lines start to end covers one of `lines` (sorted): whether the first changed line from
+    `start` on is at most `end`. One binary search, never a walk over the range, so the work does not depend on
+    the line numbers a finding gives, however large."""
+    first = bisect_left(lines, start)
+    return first < len(lines) and lines[first] <= end
 
 
 def triage(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[int]]],
@@ -249,13 +264,14 @@ def triage(findings: List[Dict[str, Any]], changed: Dict[str, Optional[Set[int]]
     a baseline (None) only the changed lines decide.
     """
     remaining = {path: Counter(counts) for path, counts in (baseline or {}).items() if counts is not None}
+    ordered = sorted_lines(changed)
     ranked = []
     # In file and line order, so the same finding listed twice is matched to the base predictably.
     for f in sorted(findings, key=lambda f: (f["path"], f["start_line"], f["end_line"], f["rule_id"])):
         lines = changed.get(f["path"])
         if lines is None:
             reason = UNKNOWN_CHANGES
-        elif any(n in lines for n in range(f["start_line"], f["end_line"] + 1)):
+        elif touches(ordered[f["path"]], f["start_line"], f["end_line"]):
             reason = CHANGED_LINES
         elif baseline is None:
             reason = None

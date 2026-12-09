@@ -6,6 +6,7 @@ import logging
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import re
@@ -31,7 +32,7 @@ def add_fingerprints(findings: List[Dict[str, Any]], repo_root: str) -> List[Dic
 
     The fingerprint ignores line numbers and whitespace, so the same finding is
     recognised in another version of the file even after it has moved. A file
-    that cannot be read, or that ends before the finding's last line (an imported
+    that cannot be read, is not a regular file, or that ends before the finding's last line (an imported
     report made from another version), leaves the fingerprint as None, which never matches.
     """
     cache: Dict[str, Optional[List[str]]] = {}
@@ -39,11 +40,7 @@ def add_fingerprints(findings: List[Dict[str, Any]], repo_root: str) -> List[Dic
     for f in findings:
         path = f["path"]
         if path not in cache:
-            try:
-                # Rows split on "\n" only, the way Git and Semgrep count lines.
-                cache[path] = (Path(repo_root) / path).read_bytes().decode("utf-8", "replace").split("\n")
-            except OSError:
-                cache[path] = None
+            cache[path] = _rows(Path(repo_root) / path)
         rows = cache[path]
         fingerprint = None
         if rows is not None and f["end_line"] <= len(rows):
@@ -51,6 +48,24 @@ def add_fingerprints(findings: List[Dict[str, Any]], repo_root: str) -> List[Dic
             fingerprint = hashlib.sha256(covered.encode("utf-8")).hexdigest()[:16]
         out.append(dict(f, fingerprint=fingerprint))
     return out
+
+
+def _rows(file: Path) -> Optional[List[str]]:
+    """The file's rows, split on "\n" only, the way Git and Semgrep count lines; None when it can't be read.
+
+    A FIFO, device or socket is refused before it is opened, so reading never blocks on one: only a regular file
+    is opened, without blocking, and checked again once open.
+    """
+    try:
+        if not stat.S_ISREG(os.stat(file).st_mode):
+            return None
+        with open(os.open(file, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = handle.read()
+    except OSError:
+        return None
+    return data.decode("utf-8", "replace").split("\n")
 
 
 def _status_line(f: Dict[str, Any]) -> str:
@@ -535,10 +550,20 @@ def _local_ruleset(config: Optional[str], repo_root: str) -> str:
 
 def _parse_json_or_raise(stdout: str) -> Dict[str, Any]:
     try:
-        return json.loads(stdout or "{}")
-    except json.JSONDecodeError as e:
+        return json.loads(stdout or "{}", object_pairs_hook=_unique_keys)
+    except (json.JSONDecodeError, RecursionError) as e:   # not JSON, or nested past the parser's own limit
         sample = (stdout or "").strip()[:800]
-        raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout=sample, stderr=str(e))
+        reason = "Scanner output is nested too deeply" if isinstance(e, RecursionError) else str(e)
+        raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout=sample, stderr=reason)
+
+
+def _unique_keys(pairs):
+    """An object of the scanner's output. A repeated key is refused: the reader would see only one of its values."""
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise SemgrepInvocationError(exit_code=65, cmd=["semgrep", "--json"], stdout="",
+                                     stderr="Scanner output repeats a key")
+    return data
 
 
 def _validate_results(results, cmd):
@@ -639,6 +664,11 @@ def _severity_floor(raw: Optional[str]) -> Optional[str]:
     if val in {"", "NONE", "OFF", "DISABLE"}:
         return None
     return _normalize_severity(val)
+
+
+def _unknown_severity_floor(raw: Optional[str]) -> bool:
+    """True when the floor is set to a value that names no severity, so _severity_floor counts it as LOW."""
+    return _severity_floor(raw) == "LOW" and (raw or "").strip().upper() != "LOW"
 
 
 def _annotation_level(f: Dict[str, Any]) -> str:

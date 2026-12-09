@@ -17,19 +17,23 @@ import errno
 import hashlib
 import json
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from analyzers.finding_store import (MAX_ACCEPT_DAYS, StoreError, accept_risk, adopt_baseline, open_findings,
                                      record_run, revoke_risk)
 from analyzers.semgrep_runner import (NEW_LEGEND, SemgrepInvocationError, _annotation_level, _severity_floor,
-                                      add_fingerprints, ascii_name, is_utf8_name, run_semgrep, summarize_findings,
-                                      to_github_annotations)
+                                      _unknown_severity_floor, add_fingerprints, ascii_name, is_utf8_name, run_semgrep,
+                                      summarize_findings, to_github_annotations)
 from analyzers.sarif_import import MAX_BYTES as SARIF_MAX_BYTES, SarifImportError, load_report
 from analyzers.triage import (NOT_IN_BASE, PRIORITY_ORDER, ChangedLines, added_lines, gate, is_source_path,
                               is_test_path, label)
@@ -141,6 +145,17 @@ class DiffError(Exception):
         self.status = status
 
 
+class MalformedGit(DiffError):
+    """git gave output that is not in the form it documents, so nothing can be read from it: a one-line refusal."""
+
+
+def git_refusal(what, error):
+    """The error a run that stops on `error` prints: one line for MalformedGit, else `what` then git's own lines."""
+    if isinstance(error, MalformedGit):
+        return f'error: {what}: {log_safe(str(error))}, no result issued.'
+    return f'error: {what}, no result issued.\n{log_safe(str(error), lines=True)}'
+
+
 def git(root: Path, *args: str, binary: bool = False, strict: bool = False):
     """Run git in the project without external diff drivers, text conversion or pagers.
 
@@ -164,6 +179,52 @@ def git(root: Path, *args: str, binary: bool = False, strict: bool = False):
     if strict and stderr.strip():
         raise DiffError(stderr.strip())
     return result.stdout
+
+
+def nul_fields(listing: bytes, command: str):
+    """The fields of a -z listing from `git command`: every one ends in NUL and none is empty.
+
+    Anything else (a listing cut short, an empty field) raises DiffError, so output git did not finish or garbled
+    is never read as fewer changes or files than it lists.
+    """
+    if not listing:
+        return []
+    if not listing.endswith(b'\0') or listing.startswith(b'\0') or b'\0\0' in listing:
+        raise MalformedGit(f'git {command} gave a malformed listing')
+    return listing[:-1].split(b'\0')
+
+
+# The statuses `git diff --name-status` gives without -B or unmerged paths: a rename or copy (R or C, with its
+# similarity) lists the old path and then the new one, any other change one path.
+CHANGE_STATUS = re.compile(r'[ADMT]|[RC][0-9]{3}')
+
+
+def name_status(listing: bytes):
+    """[(status, old path or None, path)] from `git diff --name-status -z`, parsed strictly (nul_fields()).
+
+    An unknown status, or a listing that ends before a change's last path, raises DiffError: never read as a
+    file that did not change.
+    """
+    fields = nul_fields(listing, 'diff --name-status')
+    try:
+        fields = [field.decode('utf-8') for field in fields]
+    except UnicodeDecodeError:
+        names = []
+        for name in fields:
+            try:
+                name.decode('utf-8')
+            except UnicodeDecodeError:
+                names.append(ascii_name(name))
+        raise DiffError('changed file names that are not valid UTF-8 cannot be scanned: ' + ', '.join(names)) from None
+    changes, i = [], 0
+    while i < len(fields):
+        status = fields[i]
+        paths = 2 if status[:1] in ('R', 'C') else 1
+        if not CHANGE_STATUS.fullmatch(status) or i + paths >= len(fields):
+            raise MalformedGit('git diff --name-status gave a malformed listing')
+        changes.append((status, fields[i + 1] if paths == 2 else None, fields[i + paths]))
+        i += paths + 1
+    return changes
 
 
 GIT_ESCAPES = {'\a': 'a', '\b': 'b', '\t': 't', '\n': 'n', '\v': 'v', '\f': 'f', '\r': 'r', '"': '"', '\\': '\\'}
@@ -224,28 +285,10 @@ def changes_since(root: Path, base: str, wanted=None):
     # The -z list is bytes, not text: each name is taken exactly as git lists it, or the scan stops.
     listing = git(root, 'diff', '--relative', '--name-status', '-z', '-M', '--no-ext-diff', '--no-textconv', spec,
                   binary=True)
-    try:
-        fields = listing.decode('utf-8').split('\0')
-    except UnicodeDecodeError:
-        names = []
-        for name in listing.split(b'\0'):
-            try:
-                name.decode('utf-8')
-            except UnicodeDecodeError:
-                names.append(ascii_name(name))
-        raise DiffError('changed file names that are not valid UTF-8 cannot be scanned: ' + ', '.join(names)) from None
     changed = {}
     previous = {}
     skipped = []
-    i = 0
-    while i < len(fields) - 1:
-        status = fields[i]
-        if status.startswith(('R', 'C')):
-            old, path = fields[i + 1], fields[i + 2]
-            i += 3
-        else:
-            old, path = None, fields[i + 1]
-            i += 2
+    for status, old, path in name_status(listing):
         if status.startswith('D') or (wanted is not None and path not in wanted):
             continue
         if not scannable(path, CHANGED_EXCLUDED_DIRS, wanted is not None):
@@ -285,6 +328,8 @@ def stage_base(root: Path, base: str, olds, staging: Path):
     if not olds:
         return set()
     merge_base = git(root, 'merge-base', base, 'HEAD').strip()
+    if not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', merge_base):   # SHA-1 or SHA-256: never `:path`, the index
+        raise MalformedGit('git merge-base did not give one commit')
     staged = set()
     for old in sorted(olds):
         try:
@@ -319,8 +364,9 @@ def base_findings(root: Path, base: str, olds, config: str, timeout: int):
         if not staged:
             return []
         try:
-            return add_fingerprints(run_semgrep(sorted(staged), str(staging), config=config, timeout_s=timeout),
-                                    str(staging))
+            with scanner_time():
+                found = run_semgrep(sorted(staged), str(staging), config=config, timeout_s=timeout)
+            return add_fingerprints(found, str(staging))
         except (SemgrepInvocationError, ValueError, RuntimeError, OSError):
             return None
 
@@ -410,7 +456,7 @@ def source_files(root: Path):
         return sorted(found), sorted(skipped)
     # The -z lists are bytes, so every name is read exactly as git lists it (os.fsdecode, as os.walk reads it).
     def names(listing):
-        return {os.fsdecode(name).rstrip('/') for name in listing.split(b'\0') if name}
+        return {os.fsdecode(name).rstrip('/') for name in nul_fields(listing, 'ls-files')}
 
     tracked = names(git(root, 'ls-files', '--cached', '-z', binary=True))
     untracked = names(git(root, 'ls-files', '--others', '--exclude-standard', '-z', binary=True))
@@ -449,7 +495,7 @@ def source_files(root: Path):
         elif scannable(path) and stat.S_ISREG(mode):
             found.append(path)
     inside = None   # the last ignored folder listed: git lists what is in it after it, and it stands for them
-    for path in sorted(os.fsdecode(name) for name in ignored.split(b'\0') if name):
+    for path in sorted(os.fsdecode(name) for name in nul_fields(ignored, 'ls-files')):
         if inside and path.startswith(inside):
             continue
         inside = path if path.endswith('/') else inside
@@ -533,6 +579,10 @@ def markdown(findings, base=None, baseline=None):
 
 # Check Run annotation level (analyzers.semgrep_runner) -> SARIF result level.
 SARIF_LEVEL = {'failure': 'error', 'warning': 'warning', 'notice': 'note'}
+# Written as they are in a SARIF uri: RFC 3986's path characters except `:`, which in a first segment reads as a
+# scheme. Every other character, `%`, `?`, `#`, a space and non-ASCII included, is percent-encoded, so decoding
+# the uri once gives the path.
+URI_PATH_SAFE = "/!$&'()*+,;=@"
 
 
 def sarif_document(findings):
@@ -550,7 +600,7 @@ def sarif_document(findings):
             'level': SARIF_LEVEL[_annotation_level(f)],
             'message': {'text': f.get('message') or f.get('title') or f['rule_id']},
             'locations': [{'physicalLocation': {
-                'artifactLocation': {'uri': f['path']},
+                'artifactLocation': {'uri': quote(f['path'], safe=URI_PATH_SAFE)},
                 'region': {'startLine': f['start_line'], 'endLine': f['end_line']}}}],
             'properties': {'priority': f['priority'], 'new': f['new'],
                            'new_because': f['new_because'], 'cwe': f.get('cwe')},
@@ -567,31 +617,262 @@ def sarif_document(findings):
     }
 
 
-def stage_sarif(path: Path, document) -> Path:
-    """Write the SARIF document to a temporary file in the destination's directory, and return it.
+# Every output is written relative to a handle on its folder (Destination), which needs openat, fstatat, renameat and
+# unlinkat, and O_DIRECTORY and O_NOFOLLOW. Linux and macOS have them. Windows has none, and there a --markdown,
+# --sarif or --store file is refused (write_problem()); the pinned Semgrep does not run there natively anyway.
+FOLDER_HANDLES = (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW')
+                  and all(getattr(os, call) in os.supports_dir_fd for call in ('open', 'stat', 'rename', 'unlink')))
 
-    The caller renames the complete file into place with os.replace, so a failed write leaves no
-    partial artifact. Any OSError (a missing or unwritable directory, a destination that is a
-    directory, or a name too long) propagates with the destination untouched, and the temporary is
-    removed. Those destinations are refused here, before the --markdown file is written, so that a
-    SARIF file that can't be written leaves no summary either.
+
+class Refused(OSError):
+    """A destination found, when the run writes it, to be one it may not write: its one-line refusal says why."""
+
+
+class Destination:
+    """A --markdown, --sarif or --store file as write_problem() checked it before any work.
+
+    `folder` is the real path of its folder (no link in it), `handle` a handle on that folder, held open from the check
+    to the end of the run (None when the folder did not exist), `name` the file's name in it, and `identity` the file's
+    (device, inode) then, or None when there was no file. Every write goes through `handle`, never through a path.
     """
+
+    def __init__(self, folder: Path, name: str, handle, identity=None):
+        self.folder, self.name, self.handle, self.identity = folder, name, handle, identity
+
+    def close(self):
+        if self.handle is not None:
+            os.close(self.handle)
+            self.handle = None
+
+
+def folder_handle(folder: Path) -> int:
+    """A handle on the folder at the real path `folder`, opened one name at a time from the top, each relative to the
+    last and with O_NOFOLLOW: a name that is a link, or not a folder, raises OSError, so a link swapped in anywhere on
+    the way is never followed."""
+    handle = os.open(folder.anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if stat.S_ISDIR(os.lstat(path).st_mode):
-            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
-    except (FileNotFoundError, NotADirectoryError):
-        pass   # creating the temporary file below reports a missing directory, or one that is a file
-    text = json.dumps(document, indent=2) + '\n'
-    handle = tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.sarif_', suffix='.tmp',
-                                         delete=False, encoding='utf-8')
-    temporary = Path(handle.name)
-    try:
-        with handle:
-            handle.write(text)
+        for name in folder.parts[1:]:
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=handle)
+            os.close(handle)
+            handle = inner
     except BaseException:
-        temporary.unlink(missing_ok=True)
+        os.close(handle)
+        raise
+    return handle
+
+
+def identity(info):
+    """The (device, inode) of an os.stat result: which file it is, whatever its name."""
+    return info.st_dev, info.st_ino
+
+
+def entry(destination: Destination, name=None):
+    """os.stat of `name` (the destination's own name by default) in the destination's folder, through its handle and
+    without following a link, or None when there is no such name, or the name is too long to be one (creating the
+    file then says so)."""
+    try:
+        return os.stat(name or destination.name, dir_fd=destination.handle, follow_symlinks=False)
+    except OSError as error:
+        if isinstance(error, FileNotFoundError) or error.errno == errno.ENAMETOOLONG:
+            return None
+        raise
+
+
+def recheck(destination: Destination, expected, new=False):
+    """Check `destination` again, through its handle, just before the run writes it; raise Refused unless it is as
+    checked.
+
+    Its folder's real path must still lead, without a link (folder_handle()), to the folder held open, and its name
+    must be absent or the regular file `expected` (device and inode; None for absent). `new` also allows a regular file
+    that appeared since (the store: SQLite then checks it is one).
+    """
+    if destination.handle is None:   # no folder when checked: opening it says why it can't be written, or it is new
+        os.close(folder_handle(destination.folder))
+        raise Refused('in a folder that changed during the run')
+    try:
+        handle = folder_handle(destination.folder)
+    except OSError:
+        raise Refused('in a folder that changed during the run') from None
+    try:
+        moved = identity(os.fstat(handle)) != identity(os.fstat(destination.handle))
+    finally:
+        os.close(handle)
+    if moved:
+        raise Refused('in a folder that changed during the run')
+    info = entry(destination)
+    if info is not None and stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), destination.name)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise Refused('not a regular file')
+    if (info and identity(info)) != expected and not (new and expected is None):
+        raise Refused('a file that changed during the run')
+
+
+def temporary_name(name: str, prefix: str) -> str:
+    """The one temporary file name for the destination `name`: `prefix` and a digest of the name."""
+    return f'{prefix}{hashlib.sha256(os.fsencode(name)).hexdigest()[:16]}.tmp'
+
+
+def staged(destination: Destination, data: bytes, prefix: str, private: bool) -> str:
+    """Write `data` to the temporary file for `destination` and return its name: the one writer of every file a run is
+    asked for.
+
+    The temporary is created, written and synced in the folder held open (Destination.handle), never through a path,
+    and placed() renames it onto the destination in that folder, so a write that fails part-way, for example on a full
+    disk, leaves the file as it was. A destination that is a link or not a regular file is Refused; a folder raises
+    IsADirectoryError. The temporary has one name per destination (temporary_name()): a stale one, left by a run
+    killed while writing, is removed first, and the new one is created only where no file or link has that name. A
+    private file (SARIF) is mode 0600; any other new file is 0666 less the umask, and an existing one keeps its mode.
+    Any other OSError (a missing or unwritable folder, a name too long) propagates with the destination untouched and
+    the temporary removed.
+    """
+    if destination.handle is None:
+        recheck(destination, None)   # raises: the folder is missing, or appeared after the check
+    folder, info = destination.handle, entry(destination)
+    if info is not None and stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), destination.name)
+    if info is not None and not stat.S_ISREG(info.st_mode):   # a link, device or FIFO, such as /dev/stdout
+        raise Refused('not a regular file')
+    temporary = temporary_name(destination.name, prefix)
+    try:
+        os.unlink(temporary, dir_fd=folder)
+    except FileNotFoundError:
+        pass
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600 if private else 0o666,
+                         dir_fd=folder)
+    try:
+        with open(descriptor, 'wb') as handle:
+            handle.write(data)
+            if info is not None and not private:
+                os.chmod(handle.fileno(), stat.S_IMODE(info.st_mode))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        discard(destination, temporary)
         raise
     return temporary
+
+
+def placed(destination: Destination, temporary: str, expected):
+    """Rename the temporary onto the destination, in the folder held open, once recheck() finds the destination is
+    still the file `expected`; return the (device, inode) of the file now there."""
+    recheck(destination, expected)
+    written = identity(os.stat(temporary, dir_fd=destination.handle, follow_symlinks=False))
+    os.replace(temporary, destination.name, src_dir_fd=destination.handle, dst_dir_fd=destination.handle)
+    return written
+
+
+def discard(destination: Destination, name: str):
+    """Remove `name`, a temporary or a file this run created, from the destination's folder, if it is there."""
+    try:
+        os.unlink(name, dir_fd=destination.handle)
+    except FileNotFoundError:
+        pass
+
+
+def same_file(path, other) -> bool:
+    """Whether two paths name one file: the same real path (links and relative spellings resolved), or the same
+    existing file (device and inode, so a hard link too)."""
+    if os.path.realpath(path) == os.path.realpath(other):
+        return True
+    try:
+        return os.path.samefile(path, other)
+    except (OSError, ValueError):
+        return False
+
+
+def has_other_name(info, real: Path, root: Path) -> bool:
+    """Whether the existing file `info` (os.stat result), at the real path `real`, has another name under `root`, a
+    hard link to a file the run may read.
+
+    A folder that can't be listed raises OSError: the link can't be ruled out."""
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink < 2:
+        return False
+
+    def stop(error):
+        raise error
+
+    for folder, _, names in os.walk(root, onerror=stop):
+        for name in names:
+            other = os.path.join(folder, name)
+            if identity(os.lstat(other)) == identity(info) and os.path.realpath(other) != str(real):
+                return True
+    return False
+
+
+def write_problem(path, root: Path, store=False):
+    """(the Destination `path` names, why the run may not write it there or None).
+
+    The folders on the way are followed as the system follows them, `..` included. A folder that is a symbolic link
+    in `root` is refused, as it is in the tree the run scans; one outside it, such as /tmp on macOS, is the operator's
+    and is followed. The real folder reached is then opened with folder_handle(), and the file is checked through that
+    handle, which the Destination keeps: it is never a link, a FIFO, device or socket, or a file with another name in
+    `root`. A folder is refused when the run writes it (staged()).
+    """
+    parts = Path(os.getcwd(), path).parts
+    folder, linked = Path(parts[0]), False
+    for part in parts[1:-1]:
+        if part == '..':
+            folder = folder.parent
+            continue
+        linked = linked or (folder.is_relative_to(root) and os.path.islink(folder / part))
+        folder = Path(os.path.realpath(folder / part))
+    destination = Destination(folder, parts[-1], None)
+    if not FOLDER_HANDLES:
+        return destination, 'a file this system cannot write through a folder handle'
+    try:
+        destination.handle = folder_handle(folder)
+    except (FileNotFoundError, NotADirectoryError):   # no such folder: writing the file says so
+        return destination, 'reached through a symbolic link in DIRECTORY' if linked else None
+    except OSError as error:
+        return destination, f"a file that can't be checked ({getattr(error, 'strerror', None) or error})"
+    names = [parts[-1]] + [f'{parts[-1]}{suffix}' for suffix in ('-journal', '-wal', '-shm')] if store else [parts[-1]]
+    try:
+        infos = [entry(destination, name) for name in names]
+        modes = [info.st_mode for info in infos if info is not None]
+        if any(stat.S_ISLNK(mode) for mode in modes):
+            return destination, 'not a regular file (a symbolic link)' + (
+                ' or has one as its SQLite journal' if store else '')
+        if any(not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)) for mode in modes):
+            return destination, 'not a regular file'
+        if linked:
+            return destination, 'reached through a symbolic link in DIRECTORY'
+        if has_other_name(infos[0], folder / parts[-1], root):
+            return destination, 'a file with another name in DIRECTORY (a hard link)'
+    except OSError as error:
+        return destination, f"a file that can't be checked ({getattr(error, 'strerror', None) or error})"
+    destination.identity = infos[0] and identity(infos[0])
+    return destination, None
+
+
+def output_clash(args, read=()):
+    """The error that stops the run when a file it writes may not be written, or None.
+
+    main() checks before any work, and imported() again with `read`, the paths under DIRECTORY the reports name.
+    No --store, --markdown or --sarif file may be one write_problem() refuses, or an --import-sarif or --base-sarif
+    report. No --markdown or --sarif file may also be the --store file, the other output, a file in DIRECTORY's
+    .git folder (git reads it) or a source file under DIRECTORY (a scan reads it). Files are compared by real path
+    and by identity (device and inode). Each file's Destination is kept in args.destinations: main() closes them.
+    """
+    inputs = [(f'{flag} report', path) for flag, paths in (('an --import-sarif', args.import_sarif),
+                                                           ('a --base-sarif', args.base_sarif)) for path in paths or []]
+    inputs += [('a file the run reads', args.root / path) for path in read]
+    writes = [('store', Path(args.store))] if args.store else []
+    writes += [(name, path) for name, path in (('markdown', args.markdown), ('sarif', args.sarif)) if path]
+    for name, path in writes:
+        clash = None
+        if name not in args.destinations:   # checked once; the handle is then held to the end of the run
+            args.destinations[name], clash = write_problem(path, args.root, store=name == 'store')
+        real = args.destinations[name].folder / args.destinations[name].name
+        clash = clash or next((what for what, other in inputs if same_file(path, other)), None)
+        if clash is None and name != 'store' and real.is_relative_to(args.root) and real != args.root:
+            inside = real.relative_to(args.root)
+            if '.git' in inside.parts or is_source_path(inside.name):
+                clash = 'a file the run reads'
+        if clash:
+            return f'error: --{name} {log_safe(str(path))} is {clash}, no result issued.'
+        inputs.append((f'the --{name} file', path))
+    return None
 
 
 MAX_ANNOTATIONS = 200   # as on the GitHub App's Check Run
@@ -636,6 +917,14 @@ def skipped_note(skipped):
     return f'\n\nSkipped changed files (dependency or tool folders, or minified): {shown}{more}.'
 
 
+def floor_note(args):
+    """For the report and the Markdown summary: the PRSEC_SEMGREP_MIN_SEVERITY floor that dropped findings below it
+    in a scan, or '' when there is none or it is LOW, the lowest severity, which drops nothing."""
+    floor = None if args.import_sarif else _severity_floor(os.getenv('PRSEC_SEMGREP_MIN_SEVERITY'))
+    return (f'Severity floor {floor} (PRSEC_SEMGREP_MIN_SEVERITY): findings below {floor} were dropped before triage, '
+            'so they are not reported and cannot fail the gate.') if floor not in (None, 'LOW') else ''
+
+
 MAX_ACTOR, MAX_REASON = 100, 500   # characters in --actor and --reason
 # The options that scan, which a store action (--accept-risk, --revoke-risk, --adopt-baseline, --list-findings)
 # does not.
@@ -677,7 +966,7 @@ def arguments(argv):
     parser.add_argument('--sarif', type=Path, metavar='FILE',
                         help='also write the findings as a SARIF 2.1.0 file')
     parser.add_argument('--timeout', type=int, default=300, metavar='SECONDS',
-                        help='scanner time limit (default: 300)')
+                        help='time limit of each scanner run, and of the rest of the run\'s work (default: 300)')
     parser.add_argument('--github-annotations', action='store_true',
                         help='after the report, also print one GitHub Actions workflow command per finding '
                              '(at most 200), which GitHub shows as annotations; not with --json')
@@ -811,26 +1100,68 @@ def unusable_files(root: Path, files, changed=True, reported=False):
     return None
 
 
+class OutOfTime(BaseException):
+    """The run's --timeout ran out (time_limit()). Not an Exception, so no handler of ordinary errors can turn it
+    into a result: only main() catches it, and the run exits with status 2."""
+
+
+@contextmanager
+def time_limit(seconds):
+    """Raise OutOfTime once `seconds` have passed, wherever the run is, except while Semgrep runs (scanner_time()).
+
+    The run's own work is limited this way, whatever the input: reading reports, listing files and changes, reading
+    base versions, fingerprinting and labelling. It needs interval timers and the main thread, as on Linux and macOS;
+    without them, and with `seconds` 0 or less, nothing is limited.
+    """
+    if seconds <= 0 or not hasattr(signal, 'setitimer') or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        raise OutOfTime
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@contextmanager
+def scanner_time():
+    """Pause time_limit() while Semgrep runs: --timeout limits each Semgrep run on its own (run_semgrep())."""
+    left = signal.setitimer(signal.ITIMER_REAL, 0)[0] if hasattr(signal, 'setitimer') else 0
+    try:
+        yield
+    finally:
+        if left:
+            signal.setitimer(signal.ITIMER_REAL, left)
+
+
 def scanned(args):
     """Scan the project with the service-owned rules and triage the findings.
 
     Returns the result for write_outputs() and print_report(), or ERROR.
     """
     root, previous, skipped, left_out = args.root, {}, [], []
+    floor = os.getenv('PRSEC_SEMGREP_MIN_SEVERITY')
+    if _unknown_severity_floor(floor):
+        print(log_safe(f'warning: PRSEC_SEMGREP_MIN_SEVERITY={floor.strip()!r} is not a severity, so the floor falls '
+                       'back to LOW and every finding is kept.'), file=sys.stderr)
     if args.base:
         try:
             changed, previous, skipped = changes_since(root, args.base)
         except DiffError as error:
-            print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
-                  file=sys.stderr)
+            print(git_refusal(f'cannot diff against {args.base}', error), file=sys.stderr)
             return ERROR
         files = sorted(changed)
     else:
         try:
             files, left_out = source_files(root)
         except (OSError, DiffError, Unchecked) as error:
-            print(f'error: cannot list the project files, no result issued.\n{log_safe(str(error), lines=True)}',
-                  file=sys.stderr)
+            print(git_refusal('cannot list the project files', error), file=sys.stderr)
             return ERROR
         changed = dict.fromkeys(files)   # no diff: every file's changes are unknown, so every finding is new
     problem = unusable_files(root, files, changed=bool(args.base))
@@ -843,8 +1174,9 @@ def scanned(args):
             config = Path(temporary) / 'rules.yaml'
             config.write_text(OFFLINE_RULESET)
             try:
-                findings = add_fingerprints(run_semgrep(files, str(root), config=str(config), timeout_s=args.timeout),
-                                            str(root))
+                with scanner_time():
+                    findings = run_semgrep(files, str(root), config=str(config), timeout_s=args.timeout)
+                findings = add_fingerprints(findings, str(root))
             except (SemgrepInvocationError, ValueError, RuntimeError, OSError) as error:
                 print(f'error: scan incomplete, no result issued.\n{log_safe(str(error), lines=True)}',
                       file=sys.stderr)
@@ -866,8 +1198,7 @@ def labelled(args, findings, changed, previous, scan_base):
     try:
         findings, base_scanned = label(findings, changed, previous, scan_base)
     except DiffError as error:
-        print(f'error: cannot read the base versions from {args.base}, no result issued.\n'
-              f'{log_safe(str(error), lines=True)}', file=sys.stderr)
+        print(git_refusal(f'cannot read the base versions from {args.base}', error), file=sys.stderr)
         return None
     if not base_scanned:
         print('warning: the base versions of the changed files could not be scanned, '
@@ -876,8 +1207,13 @@ def labelled(args, findings, changed, previous, scan_base):
 
 
 def read_report(path: Path):
-    """load_report() of one report file named on the command line: a regular file of at most 16 MiB."""
+    """load_report() of one report file named on the command line: a regular file of at most 16 MiB.
+
+    A path that is not a regular file is refused before it is opened, and checked again once open.
+    """
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):   # a FIFO, device or socket is never opened
+            raise SarifImportError('not a regular file')
         descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
         with open(descriptor, 'rb') as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -913,6 +1249,10 @@ def imported(args):
         return ERROR
     head, root, previous, skipped = reports['head'], args.root, {}, []
     named = {f['path'] for f in head}
+    problem = output_clash(args, sorted(named))   # the files the reports name are read: no output may be one
+    if problem:
+        print(problem, file=sys.stderr)
+        return ERROR
     # The report's paths are read in the project: each must be a regular file there, as a scanned file must be,
     # changed or not, so a path that names no file is refused before --base leaves out the unchanged ones.
     problem = unusable_files(root, sorted(named), reported=True)
@@ -923,8 +1263,7 @@ def imported(args):
         try:
             changed, previous, skipped = changes_since(root, args.base, named)
         except DiffError as error:
-            print(f'error: cannot diff against {args.base}, no result issued.\n{log_safe(str(error), lines=True)}',
-                  file=sys.stderr)
+            print(git_refusal(f'cannot diff against {args.base}', error), file=sys.stderr)
             return ERROR
     else:
         changed = {f['path']: None for f in head}   # no diff: every finding is new
@@ -957,6 +1296,22 @@ def store_scope(args):
     return f'{SCAN_SCOPE}, severity floor {floor or "none"}'
 
 
+def store_changed(args):
+    """The one-line refusal when the --store, or its folder, is not as checked before any work, or None.
+
+    SQLite opens the store by its path, and its journal beside it, so the store can't be written through the folder
+    handle the outputs are: recheck() runs just before SQLite opens it instead. A store created since is allowed (SQLite
+    then checks it is a store); other errors are left to the store to report."""
+    destination = args.destinations['store']
+    try:
+        recheck(destination, destination.identity, new=True)
+    except Refused as error:
+        return f'error: --store {log_safe(args.store)} is {error}, no result issued.'
+    except OSError:
+        pass
+    return None
+
+
 def stored(args, result):
     """Record the run in the --store before any output file is written. Returns ERROR when it can't be recorded.
 
@@ -964,6 +1319,10 @@ def stored(args, result):
     changed files, and sast-triage can't tell whether an imported report covered the whole repository.
     In the same transaction, the store's decisions are read; decided() relabels the findings with them.
     """
+    problem = store_changed(args)
+    if problem:
+        print(problem, file=sys.stderr)
+        return ERROR
     scope, complete = store_scope(args), not (args.base or args.import_sarif)
     try:
         summary = record_run(args.store, args.repository, scope, complete, result['findings'],
@@ -1008,6 +1367,10 @@ def decided(result, baseline, decided_findings):
 def store_action(args):
     """--accept-risk, --revoke-risk, --adopt-baseline or --list-findings: one change to the store, or a listing,
     without a scan."""
+    problem = store_changed(args)
+    if problem:
+        print(problem, file=sys.stderr)
+        return ERROR
     try:
         if args.action == 'accept_risk':
             record = accept_risk(args.store, args.repository, args.accept_risk, args.actor, args.reason, args.until)
@@ -1044,60 +1407,87 @@ def print_findings(args, listed):
                        f"age {f['age_days']} days, due {f['due_at']}{status}"))
 
 
+def output_error(args, kind, error):
+    """Print the one line that says why the `kind` ('SARIF' or 'Markdown') file can't be written; return ERROR."""
+    path = getattr(args, kind.lower())
+    if isinstance(error, Refused):
+        print(f'error: --{kind.lower()} {log_safe(str(path))} is {error}, no result issued.', file=sys.stderr)
+    else:
+        print(f"error: could not write the {kind} file {path}: {getattr(error, 'strerror', None) or error}, "
+              'no result issued.', file=sys.stderr)
+    return ERROR
+
+
+def read_back(destination: Destination):
+    """The bytes of the regular file at `destination`, read through its folder handle without following a link, so
+    they can be written back; None when it can't be read (the error then says so)."""
+    try:
+        with open(os.open(destination.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0),
+                          dir_fd=destination.handle), 'rb') as handle:
+            return handle.read() if stat.S_ISREG(os.fstat(handle.fileno()).st_mode) else None
+    except OSError:
+        return None
+
+
 def write_outputs(args, result):
     """Write the --sarif and --markdown files, as one result. Returns ERROR when they can't be written, else None.
 
-    The SARIF file is staged first and renamed into place only once the Markdown file is written. If that rename
-    fails, the Markdown file is removed if this scan created it, or gets back the bytes it held, so a destination
-    that can't be written leaves the other one as it was.
+    Both are written to temporary files first (staged()), in the folders checked before any work. Then the Markdown
+    file is renamed into place, and the SARIF file after it (placed()). If that rename fails, the Markdown file is
+    removed if this scan created it, or gets back the bytes it held, so a destination that can't be written leaves the
+    other one as it was. Every refusal and error is one line.
     """
     findings, skipped, left_out = result['findings'], result['skipped'], result['left_out']
-    staged, created, old_summary = None, False, None
+    note = f'\n\nSkipped: {skipped_paths(left_out, code=True)}.' if left_out else ''
+    floor = floor_note(args)
+    note += f'\n\n{floor}' if floor else ''
+    reports = [('SARIF', 'sarif', '.sarif_', lambda: json.dumps(sarif_document(findings), indent=2) + '\n'),
+               ('Markdown', 'markdown', '.markdown_', lambda: markdown(findings, args.base, result.get('baseline'))
+                + skipped_note(skipped) + note + '\n')]   # SARIF files are private (mode 0600), as they always were
+    written = {}   # kind -> (temporary, destination)
     try:
-        if args.sarif:
-            try:
-                staged = stage_sarif(args.sarif, sarif_document(findings))
-            except OSError as error:
-                print(f'error: could not write the SARIF file {args.sarif}, no result issued.\n{error}',
-                      file=sys.stderr)
-                return ERROR
-        if args.markdown:
-            created = not os.path.lexists(args.markdown)
-            if staged and not created:
+        for kind, flag, prefix, text in reports:
+            if getattr(args, flag):
+                destination = args.destinations[flag]
                 try:
-                    old_summary = args.markdown.read_bytes() if args.markdown.is_file() else None
-                except OSError:
-                    pass   # it can't be put back if the rename fails, and the error then says so
+                    written[kind] = (staged(destination, text().encode('utf-8'), prefix, kind == 'SARIF'), destination)
+                except OSError as error:
+                    return output_error(args, kind, error)
+        created, old_summary = False, None
+        if 'Markdown' in written:
+            temporary, summary = written['Markdown']
+            created = summary.identity is None
+            if 'SARIF' in written and not created:
+                old_summary = read_back(summary)
             try:
-                note = f'\n\nSkipped: {skipped_paths(left_out, code=True)}.' if left_out else ''
-                args.markdown.write_text(markdown(findings, args.base, result.get('baseline')) + skipped_note(skipped)
-                                         + note + '\n')
+                ours = placed(summary, temporary, summary.identity)
             except OSError as error:
-                print(f'error: could not write the Markdown file {args.markdown}, no result issued.\n{error}',
-                      file=sys.stderr)
-                return ERROR
-        if staged:
+                return output_error(args, 'Markdown', error)
+            written.pop('Markdown')
+        if 'SARIF' in written:
             try:
-                os.replace(staged, args.sarif)
+                placed(written['SARIF'][1], written['SARIF'][0], written['SARIF'][1].identity)
             except OSError as error:
-                print(f'error: could not write the SARIF file {args.sarif}, no result issued.\n{error}',
-                      file=sys.stderr)
+                output_error(args, 'SARIF', error)
                 if args.markdown:   # the summary is no result either
                     try:
                         if created:
-                            args.markdown.unlink()
+                            recheck(summary, ours)
+                            discard(summary, summary.name)
                         elif old_summary is None:
                             raise OSError('its old content was not read: it is unreadable or not a regular file')
                         else:
-                            args.markdown.write_bytes(old_summary)
+                            written['Markdown'] = (staged(summary, old_summary, '.markdown_', False), summary)
+                            placed(summary, written['Markdown'][0], ours)
+                            written.pop('Markdown')
                     except OSError as reason:
-                        print(f'error: the Markdown file {args.markdown} could not be put back as it was.\n{reason}',
-                              file=sys.stderr)
+                        print(f'error: the Markdown file {args.markdown} could not be put back as it was: '
+                              f"{getattr(reason, 'strerror', None) or reason}", file=sys.stderr)
                 return ERROR
-            staged = None
+            written.pop('SARIF')
     finally:
-        if staged:
-            staged.unlink(missing_ok=True)
+        for temporary, destination in written.values():
+            discard(destination, temporary)
     return None
 
 
@@ -1152,6 +1542,9 @@ def print_report(args, result):
         print(log_safe(f'Skipped changed files: {", ".join(skipped)}'))
     if left_out:
         print(log_safe(f'Skipped: {skipped_paths(left_out)}.'))
+    floor = floor_note(args)
+    if floor:
+        print(floor)
     if files or args.import_sarif:
         print_summary(title, findings, result['conclusion'], args.base, result.get('baseline'))
     else:
@@ -1163,9 +1556,32 @@ def print_report(args, result):
 
 def main(argv=None):
     args = arguments(argv)
+    args.destinations = {}   # 'store', 'markdown', 'sarif' -> Destination, each folder held open until the run ends
+    try:
+        return checked_run(args)
+    finally:
+        for destination in args.destinations.values():
+            destination.close()
+
+
+def checked_run(args):
+    """main(), once arguments are read: check every file the run writes, then scan or import, record and write."""
     if args.action:
+        problem = output_clash(args)
+        if problem:
+            print(problem, file=sys.stderr)
+            return ERROR
         return store_action(args)
-    result = imported(args) if args.import_sarif else scanned(args)
+    try:
+        with time_limit(args.timeout):
+            problem = output_clash(args)
+            if problem:
+                print(problem, file=sys.stderr)
+                return ERROR
+            result = imported(args) if args.import_sarif else scanned(args)
+    except OutOfTime:
+        print(f'error: the run took longer than --timeout {args.timeout} seconds, no result issued.', file=sys.stderr)
+        return ERROR
     if (result == ERROR or (args.store is not None and stored(args, result) == ERROR)
             or write_outputs(args, result) == ERROR):
         return ERROR

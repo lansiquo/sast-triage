@@ -57,7 +57,20 @@ Each run has a scope, and only a complete run can mark a finding fixed:
 | `--import-sarif` | `imported reports` | No: sast-triage can't tell whether a report covered the whole repository |
 
 A scan that stops with exit status 2, such as on a scanner error or a timeout, issues no result and
-records nothing.
+records nothing. A `--markdown` or `--sarif` file that is the store, also through a link, a hard link or
+another spelling of its path, is refused before the run starts: exit status 2, and the store is unchanged.
+So is a `--store` that is a symbolic link, is reached through one in `DIRECTORY`, has a symbolic link as its
+SQLite journal or has another name in `DIRECTORY` (see [Command line](command-line.md#exit-codes)).
+
+The store does not get the reports' guarantee that a file is written only into the folder that was
+checked. SQLite opens the store by its path, and creates its journal beside it by path at each write;
+Python's `sqlite3` can't open a database through an open folder. Instead, just before SQLite opens the
+store, the run checks again, through the folder it opened before any work, that the store's folder path
+still leads to that folder without a link and that the store is still the file checked (or a new file).
+If not, it stops with exit status 2 and one line, such as
+`error: --store FILE is in a folder that changed during the run, no result issued.`, and SQLite never opens
+it. A change made after that check, while SQLite opens or writes the store, is not caught: making one needs
+another program with write access to the store's folder during the run.
 
 ## Lifecycle
 
@@ -162,6 +175,9 @@ scan_repo.py . --store findings.db --repository acme/web --adopt-baseline 4 --ac
   `Full scan: a finding is new unless the baseline adopted from run 4 has it.`, and the Markdown
   legend says `New: not in the baseline adopted from run 4.`
 - The latest adoption is the baseline. A `--base` scan and an imported report label findings as before.
+- A full scan checks the baseline's run again, as `--adopt-baseline` does. A stored baseline whose run
+  could not be adopted (not complete, another scope or repository, or recorded before the store kept each
+  run's findings) decides nothing: the scan labels findings, and exits, as it would with no baseline.
 - Keep one baseline per branch by storing each branch under its own `--repository` name or store file.
 
 ### Age and due time

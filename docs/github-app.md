@@ -68,9 +68,19 @@ It applies to the scan of the base version too. Semgrep itself never sees it.
 | `MEDIUM`, or `WARNING` or `WARN` | Drops low findings |
 | `HIGH`, or `ERROR` | Drops medium and low findings |
 | `CRITICAL`, or `BLOCKER` | Keeps only critical findings |
-| Anything else, such as `INFO` or a misspelling | Counts as `LOW`: every finding is kept, with no error or warning |
+| Anything else, such as `INFO` or a misspelling | Counts as `LOW`: every finding is kept. The command line and the Action print one warning line on stderr naming the value; the App doesn't |
 
 Case and surrounding spaces don't matter. A finding at the floor is kept.
+
+When a floor above `LOW` is set, the command line's report names it on one line before the findings, and its
+Markdown summary, which the Action adds to the job summary, ends with the same line. For example:
+
+```text
+Severity floor CRITICAL (PRSEC_SEMGREP_MIN_SEVERITY): findings below CRITICAL were dropped before triage, so they are not reported and cannot fail the gate.
+```
+
+`--json` and SARIF output don't change. An `--import-sarif` run, which the floor doesn't apply to,
+neither names it nor warns.
 
 The 41 service-owned rules report only high findings (rule severity ERROR, 29 rules) and medium findings
 (WARNING, 12 rules). So with those rules:
