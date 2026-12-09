@@ -175,6 +175,9 @@ scan_repo.py . --store findings.db --repository acme/web --adopt-baseline 4 --ac
   `Full scan: a finding is new unless the baseline adopted from run 4 has it.`, and the Markdown
   legend says `New: not in the baseline adopted from run 4.`
 - The latest adoption is the baseline. A `--base` scan and an imported report label findings as before.
+- A full scan checks the baseline's run again, as `--adopt-baseline` does. A stored baseline whose run
+  could not be adopted (not complete, another scope or repository, or recorded before the store kept each
+  run's findings) decides nothing: the scan labels findings, and exits, as it would with no baseline.
 - Keep one baseline per branch by storing each branch under its own `--repository` name or store file.
 
 ### Age and due time
