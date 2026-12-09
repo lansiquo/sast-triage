@@ -666,6 +666,11 @@ def _severity_floor(raw: Optional[str]) -> Optional[str]:
     return _normalize_severity(val)
 
 
+def _unknown_severity_floor(raw: Optional[str]) -> bool:
+    """True when the floor is set to a value that names no severity, so _severity_floor counts it as LOW."""
+    return _severity_floor(raw) == "LOW" and (raw or "").strip().upper() != "LOW"
+
+
 def _annotation_level(f: Dict[str, Any]) -> str:
     """Red only for what fails the check (new P1). New P2 warns; everything else is a notice."""
     if f["new"] and f["priority"] == "P1":
