@@ -27,6 +27,7 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from analyzers.finding_store import (MAX_ACCEPT_DAYS, StoreError, accept_risk, adopt_baseline, open_findings,
                                      record_run, revoke_risk)
@@ -578,6 +579,10 @@ def markdown(findings, base=None, baseline=None):
 
 # Check Run annotation level (analyzers.semgrep_runner) -> SARIF result level.
 SARIF_LEVEL = {'failure': 'error', 'warning': 'warning', 'notice': 'note'}
+# Written as they are in a SARIF uri: RFC 3986's path characters except `:`, which in a first segment reads as a
+# scheme. Every other character, `%`, `?`, `#`, a space and non-ASCII included, is percent-encoded, so decoding
+# the uri once gives the path.
+URI_PATH_SAFE = "/!$&'()*+,;=@"
 
 
 def sarif_document(findings):
@@ -595,7 +600,7 @@ def sarif_document(findings):
             'level': SARIF_LEVEL[_annotation_level(f)],
             'message': {'text': f.get('message') or f.get('title') or f['rule_id']},
             'locations': [{'physicalLocation': {
-                'artifactLocation': {'uri': f['path']},
+                'artifactLocation': {'uri': quote(f['path'], safe=URI_PATH_SAFE)},
                 'region': {'startLine': f['start_line'], 'endLine': f['end_line']}}}],
             'properties': {'priority': f['priority'], 'new': f['new'],
                            'new_because': f['new_because'], 'cwe': f.get('cwe')},

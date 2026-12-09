@@ -455,27 +455,35 @@ def adopt_baseline(store: str, repository: str, run: int, scope: str, actor: str
     """
     adopted_at = stamp(now or utc_now())
     with _transaction(store, adopted_at) as db:
-        row = db.execute('SELECT scope, complete, findings, recorded_schema FROM runs WHERE id = ? AND repository = ?',
-                         (run, repository)).fetchone()
-        if row is None:
-            raise StoreError(f'run {run} is not a run of this repository')
-        if not row[1]:
-            raise StoreError(f'run {run} is not a complete run: only a full scan can be a baseline')
-        if row[0] != scope:
-            raise StoreError(f'run {run} has another scope (other rules or severity floor) than this scan')
-        if row[3] < 2 or db.execute('SELECT count(*) FROM run_findings WHERE run_id = ?', (run,)).fetchone()[0] != row[2]:
-            raise StoreError(f'run {run} was recorded before the store kept each run\'s findings; '
-                             'record a new full scan and adopt it')
+        findings = _adoptable(db, repository, run, scope)
         db.execute('INSERT INTO baselines (repository, scope, run_id, actor, adopted_at) VALUES (?, ?, ?, ?, ?)',
                    (repository, scope, run, actor, adopted_at))
-    return {'run': run, 'findings': row[2], 'actor': actor, 'adopted_at': adopted_at}
+    return {'run': run, 'findings': findings, 'actor': actor, 'adopted_at': adopted_at}
+
+
+def _adoptable(db, repository: str, run: int, scope: str) -> int:
+    """The number of findings of recorded run `run` of `repository`. Raises StoreError, saying why, when the run
+    can't be the baseline of `scope`."""
+    row = db.execute('SELECT scope, complete, findings, recorded_schema FROM runs WHERE id = ? AND repository = ?',
+                     (run, repository)).fetchone()
+    if row is None:
+        raise StoreError(f'run {run} is not a run of this repository')
+    if not row[1]:
+        raise StoreError(f'run {run} is not a complete run: only a full scan can be a baseline')
+    if row[0] != scope:
+        raise StoreError(f'run {run} has another scope (other rules or severity floor) than this scan')
+    if row[3] < 2 or db.execute('SELECT count(*) FROM run_findings WHERE run_id = ?', (run,)).fetchone()[0] != row[2]:
+        raise StoreError(f'run {run} was recorded before the store kept each run\'s findings; '
+                         'record a new full scan and adopt it')
+    return row[2]
 
 
 def decisions(store: str, repository: str, scope: str, complete: bool, findings: List[Dict[str, Any]],
               now: Optional[datetime] = None) -> Tuple[Optional[int], List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     """What the store decided about a recorded run's findings: the baseline run, and each decided finding.
 
-    The baseline (the latest adopted run of `scope`) applies only to a complete run. Returns the baseline run
+    The baseline (the latest adopted run of `scope`) applies only to a complete run, and only when adopt_baseline()
+    would still accept its run; otherwise there is none. Returns the baseline run
     (or None) and (finding, decision) pairs, where the decision holds `accepted_risk` (the active record with
     the latest expiry) and/or `baseline_run` (when the baseline run saw the finding). Expired and revoked records
     decide nothing. An accepted risk decides a finding only when every finding of the run with the same path, tool,
@@ -491,6 +499,11 @@ def _decide(db, repository, scope, complete, findings, when):
     keyed, risks, decided = identify(findings)[0], {}, []
     baseline = db.execute('SELECT run_id FROM baselines WHERE repository = ? AND scope = ? ORDER BY id DESC '
                           'LIMIT 1', (repository, scope)).fetchone() if complete else None
+    if baseline:
+        try:
+            _adoptable(db, repository, baseline[0], scope)
+        except StoreError:
+            baseline = None   # a stored baseline row decides only for a run adopt_baseline() would accept
     for key, f in keyed:
         row = db.execute('SELECT id FROM findings WHERE repository = ? AND path = ? AND tool = ? AND rule_id = ? '
                          'AND fingerprint = ? AND occurrence = ?', (repository, *key)).fetchone()
