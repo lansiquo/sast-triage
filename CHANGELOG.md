@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [2.7.0] - 2026-12-09
+The optional finding store uses schema version 4. Accepted risks recorded before the 365-day limit keep their expiry and can be revoked.
+
 ### Security
 - **A scan of a folder below the top of the checkout could have git read a repository committed into the scanned files instead of the checkout's own, so a new P1 could pass the gate and a git setting in those files could run a command; sast-triage's own git commands now read only the checkout's repository and start no fetch or other program, and the git commands Semgrep runs find no repository at all.** (GHSA-8c48-6f7h-j639)
 - **Scanner output that repeated a field could hide a scanner error and pass the gate; it is now refused as a scanner error, with exit status 2.** A repeated field anywhere in the output is refused, since only one of its values would be read.
@@ -226,7 +230,8 @@ Upgrading from 1.0.0: the app reads `.env` only when `PRSEC_LOAD_DOTENV=1` (`mak
 ### Added
 - Initial tag and first protected merge baseline.
 
-[Unreleased]: https://github.com/lansiquo/sast-triage/compare/v2.6.5...HEAD
+[Unreleased]: https://github.com/lansiquo/sast-triage/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/lansiquo/sast-triage/compare/v2.6.5...v2.7.0
 [2.6.5]: https://github.com/lansiquo/sast-triage/compare/v2.6.4...v2.6.5
 [2.6.4]: https://github.com/lansiquo/sast-triage/compare/v2.6.3...v2.6.4
 [2.6.3]: https://github.com/lansiquo/sast-triage/compare/v2.6.2...v2.6.3
