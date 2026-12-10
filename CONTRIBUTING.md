@@ -42,6 +42,17 @@
   a fresh virtual environment, and checks that `sast-triage`, run from outside the checkout, scans
   `tests/fixtures/project` with exit status 1 and prints what `python scan_repo.py` prints.
 
+##### Fuzz tests
+
+`tests/test_parser_fuzz.py` runs in `make test`. It feeds seeded generated inputs to the command line's readers of input its user did not write: a supplied SARIF report, git's output, the scanner's output, the findings store, and the bytes of the scanned source files. It uses only the standard library's `random.Random` and needs no network.
+
+- Each kind and class has at least 200 generated cases per run. In the wrong-type class every field of the valid SARIF report, scanner output and store (the columns of the current schema included) is replaced in turn by each of the other JSON or SQLite types, so those drivers run one case for each field and type if that is more than 200.
+- A failing case, a limit case (just under, at and just over a declared limit) included, names its seed and number, as `seed=<seed> case=<N> [<label>]`. Replay it alone with `FUZZ_SEED=<seed> FUZZ_CASE=<N> python -m pytest tests/test_parser_fuzz.py -k <test name>`. `FUZZ_SEED=<number>` alone runs other cases. The default seed is `SEED` in the file. The store cases run on a fixed clock (`STORE_NOW`), so a seed and case give the same cases on any date.
+- A case that takes longer than 10 seconds fails with its seed. An alarm interrupts a Python loop, a regular expression or a wait; `scan_repo.py`'s own `--timeout` replaces that alarm while it runs, so a watchdog thread and a check of the elapsed time after the case cover a case that goes through it.
+- The gate-bypass property starts from inputs that fail the gate and requires that no generated mutation exits 0 unless it removes the finding itself, by a rule written in the test: no finding, or a finding that is not a new P1, or (for git's answers) a changed file whose line 4 the patch leaves as it was and whose base file holds the same covered text at the line the patch maps it to. Git's status letters are mutated to any value, unknown ones included. The test file shows that the property fails against stand-ins that let a bypass through.
+- The inventory test searches every module outside `tests/` and `deploy/`, including each module's top-level code and nested classes, for functions that call or refer to a reading name (`READING_NAMES` in the test file: `open`, `io.open`, `Path.read_text`, `os.read`, `sqlite3.connect`, `subprocess.run`, `sys.stdin` and the like), by dotted name, import alias, assignment alias or `getattr` with a constant name. Add a new reader to `COVERED` (and to a driver) or to `EXCLUDED` with its reason, or that test fails and names it. `PLANTED_READERS` lists the forms the rule is tested against.
+- The new tests need no raised process limit: `python -m pytest -q tests/test_parser_fuzz.py` passes under `ulimit -u 256`.
+
 ##### Layout
 
 | Path | Contents |
