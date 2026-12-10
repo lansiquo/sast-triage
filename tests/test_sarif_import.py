@@ -630,6 +630,8 @@ RULE_REFUSED = {
     "toolComponent without an index": codeql_with(with_rule_reference(toolComponent={"name": "codeql/javascript-queries"})),
     "toolComponent index as text": codeql_with(with_rule_reference(toolComponent={"index": "0"})),
     "toolComponent not an object": codeql_with(with_rule_reference(toolComponent=0)),
+    "toolComponent index -1 into the driver": semgrep_with(lambda d: with_result(
+        rule={"id": first_result(d)["ruleId"], "toolComponent": {"index": -1}})(d)),
     "index as text": codeql_with(with_rule_reference(index="0")),
     "index as boolean": codeql_with(with_rule_reference(index=False)),
     "index as float": codeql_with(with_rule_reference(index=0.0)),
@@ -739,3 +741,12 @@ def test_the_report_names_its_repository_once_or_not_at_all():
     unpaired = json.dumps(SEMGREP).replace('"Semgrep OSS"', '"Semgrep \\ud800"').encode()
     with pytest.raises(SarifImportError, match="unpaired surrogate"):
         load_sarif(unpaired)
+
+
+@pytest.mark.parametrize("provenance", [{}, "", 0, None, {"repositoryUri": "https://github.com/example/project"}])
+def test_a_versionControlProvenance_that_is_not_a_list_is_refused(provenance):
+    from analyzers.sarif_import import load_report
+    document = copy.deepcopy(SEMGREP)
+    document["runs"][0]["versionControlProvenance"] = provenance
+    with pytest.raises(SarifImportError, match="must be a list"):
+        load_report(json.dumps(document).encode())

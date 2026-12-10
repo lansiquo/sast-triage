@@ -36,6 +36,10 @@ ADDED_LINES = [
     # Missing or unreadable patch: unknown.
     (None, None), ('', None), (42, None), ('Binary files differ', None),
     ('@@ broken @@\n+x', None), ('@@ -1 +1 @@\n*odd', None),
+    # A hunk that holds fewer rows than its header declares is unknown, even when another hunk follows it.
+    ('@@ -1,2 +1,1 @@\n a\n@@ -5 +5 @@\n-x\n+y', None),
+    # A blank context row in a CRLF diff has lost its leading space: it is still an unchanged line.
+    ('@@ -1,2 +1,2 @@\r\n\r\n-x\r\n+y\r\n', {2}),
 ]
 
 
@@ -299,6 +303,10 @@ def test_one_flaw_on_a_line_is_reported_once_per_label_and_a_new_finding_is_neve
 def test_summary_lists_at_most_ten_new_p1_findings():
     _, md = summarize_findings(triage([finding('app.py', n) for n in range(1, 13)], {'app.py': None}))
     assert md.count('`app.py:') == 10 and '- and 2 more' in md
+    # Exactly ten are all listed, and no "and 0 more" line follows them; eleven add one.
+    for total, more in ((10, False), (11, True)):
+        _, md = summarize_findings(triage([finding('app.py', n) for n in range(1, total + 1)], {'app.py': None}))
+        assert md.count('`app.py:') == 10 and ('- and 1 more' in md) is more and '- and 0 more' not in md, total
 
 
 def run_pipeline(tmp_path, monkeypatch, findings, changed):
@@ -393,6 +401,17 @@ def test_fingerprints_ignore_line_numbers_and_indentation_but_not_content(tmp_pa
                              str(tmp_path))
     a, b, c, gone = (f['fingerprint'] for f in found)
     assert a == b and a != c and len(a) == 16 and gone is None
+
+
+def test_fingerprints_cover_a_finding_that_ends_on_the_last_line(tmp_path):
+    # The last row of a file, with or without a final newline, is a row like any other: it has a fingerprint, so a
+    # base finding on it can match. A finding that ends past the last row has none, which never matches.
+    (tmp_path / 'ends_with_newline.py').write_text('x = 1\nos.system(cmd)\n')
+    (tmp_path / 'no_newline.py').write_text('x = 1\nos.system(cmd)')
+    found = add_fingerprints([finding('ends_with_newline.py', 2), finding('no_newline.py', 2),
+                              finding('no_newline.py', 3)], str(tmp_path))
+    assert found[0]['fingerprint'] is not None and found[0]['fingerprint'] == found[1]['fingerprint']
+    assert found[2]['fingerprint'] is None
 
 
 def test_fingerprints_never_open_a_named_pipe(tmp_path):
@@ -637,3 +656,29 @@ def test_a_base_finding_from_another_tool_never_matches():
         labelled, _ = label(head, changed, {'app.py': 'app.py'},
                             lambda paths: [finding('app.py', 1, fingerprint='x', tool=base_tool)])
         assert labelled[0]['new'] is new, base_tool
+
+
+def test_two_identical_findings_on_one_line_match_a_base_that_had_one():
+    # The base had one finding here: of two identical findings on that same untouched line, one is pre-existing and
+    # the other is new. Counting the base finding twice, or not using it up, would make both pre-existing.
+    base = baseline_counts([finding('app.py', 4, fingerprint='x')])
+    head = [finding('app.py', 4, fingerprint='x'), finding('app.py', 4, fingerprint='x')]
+    ranked = triage(head, {'app.py': ChangedLines()}, base)
+    assert sorted(f['new'] for f in ranked) == [False, True]
+    assert gate(ranked) == 'failure'
+    # A base that had it twice uses up one count for each copy: both copies are pre-existing, a third is new.
+    base = baseline_counts([finding('app.py', 4, fingerprint='x')] * 2)
+    ranked = triage(head, {'app.py': ChangedLines()}, base)
+    assert [f['new'] for f in ranked] == [False, False]
+    assert sorted(f['new'] for f in triage(head + head[:1], {'app.py': ChangedLines()}, base)) == [False, False, True]
+
+
+def test_the_most_severe_finding_of_one_flaw_is_kept_whichever_comes_first():
+    # Two rules report the same flaw (same file, line, CWE and status): the HIGH one stays, so a new P1 is never
+    # replaced by the MEDIUM report of the same flaw that comes after it.
+    high = finding('app.py', 5, severity='HIGH', cwe='CWE-89', rule_id='py-high')
+    medium = finding('app.py', 5, severity='MEDIUM', cwe='CWE-89', rule_id='py-medium')
+    for pair in ([high, medium], [medium, high]):
+        ranked = triage(pair, {'app.py': None})
+        assert [(f['rule_id'], f['priority']) for f in ranked] == [('py-high', 'P1')], pair
+        assert gate(ranked) == 'failure'

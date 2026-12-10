@@ -1,6 +1,7 @@
 """Scanner wrapper: refused configurations, timeouts and untrustworthy output. No scanner is started."""
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -237,3 +238,34 @@ def test_semgrep_runs_with_metrics_off_and_only_the_local_rule_file(tmp_path, mo
     assert cmd.count('--config') == 1 and cmd[cmd.index('--config') + 1] == str(rules)
     assert {'--metrics=off', '--disable-version-check', '--disable-nosem'} <= set(cmd)
     assert env['SEMGREP_SEND_METRICS'] == 'off' and env['SEMGREP_ENABLE_VERSION_CHECK'] == '0'
+
+
+def test_the_scanner_process_gets_five_seconds_beyond_its_own_timeout(tmp_path, monkeypatch):
+    # Semgrep's own --timeout is timeout_s; the process around it may take 5 seconds longer, never fewer.
+    (tmp_path / 'main.py').write_text('print(1)\n')
+    monkeypatch.setattr(runner, '_ensure_semgrep_available', lambda: '/fake/semgrep')
+    seen = []
+    monkeypatch.setattr(runner, '_bounded_container_run', lambda **k: seen.append(k['timeout'])
+                        or subprocess.CompletedProcess([], 0, json.dumps(clean()), ''))
+    assert runner.run_semgrep(['main.py'], str(tmp_path), config='/trusted/rules.yml', timeout_s=30) == []
+    assert seen == [35]
+
+
+def test_the_sandbox_gets_readable_folders_and_files_to_scan(tmp_path, monkeypatch):
+    # The container runs as another user: every staged folder must be listable and every file readable by it.
+    (tmp_path / 'pkg').mkdir()
+    (tmp_path / 'pkg' / 'main.py').write_text('print(1)\n')
+    rules = tmp_path.parent / f'{tmp_path.name}-modes.yml'
+    rules.write_text('rules: []')
+    monkeypatch.setenv('PRSEC_SCANNER_IMAGE', PINNED)
+    monkeypatch.setenv('PRSEC_SCANNER_BACKEND', 'docker')
+    monkeypatch.setattr(runner.subprocess, 'run', lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, '', ''))
+    modes = {}
+
+    def process(cmd, cwd, env, timeout):
+        for entry in Path(cwd).rglob('*'):
+            modes[entry.relative_to(cwd).as_posix()] = entry.stat().st_mode & 0o777
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(clean(scanned=('pkg/main.py',))), '')
+    monkeypatch.setattr(runner, '_bounded_container_run', process)
+    assert runner.run_semgrep(['pkg/main.py'], str(tmp_path), config=str(rules)) == []
+    assert modes['pkg'] == 0o755 and modes['pkg/main.py'] == 0o644
