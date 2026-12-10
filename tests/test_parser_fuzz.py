@@ -31,7 +31,7 @@ import pytest
 
 import scan_repo
 from analyzers import finding_store, semgrep_runner as runner, triage
-from analyzers.sarif_import import MAX_BYTES, MAX_DEPTH, MAX_INTEGER_DIGITS, MAX_RULES, MAX_RESULTS, MAX_RUNS, \
+from analyzers.sarif_import import MAX_BYTES, MAX_DEPTH, MAX_INTEGER_DIGITS, MAX_RULES, MAX_URI_DECODES, MAX_RESULTS, MAX_RUNS, \
     MAX_STRING, SarifImportError, load_report
 from analyzers.semgrep_runner import SemgrepInvocationError
 from conftest import Fuzz
@@ -426,6 +426,91 @@ def test_sarif_gate_bypass_property(fuzz, project, tmp_path):
     sarif_gate_property(fuzz, project, tmp_path)
 
 
+# The uri of a result is percent-decoded once, and a path that still holds a `%` escape is checked again as each
+# further decode reads it, for up to MAX_URI_DECODES forms (SARIF import, `_relative_path`).
+def encoded(text, layers):
+    """`text` with every character as a %XX escape, then escaped again so that `layers` decodes give `text` back."""
+    text = ''.join(f'%{byte:02x}' for byte in text.encode())
+    for _ in range(layers - 1):
+        text = text.replace('%', '%25')
+    return text
+
+
+def report_at(uri, tool='scanner'):
+    document = sarif_document()
+    document['runs'][0]['tool']['driver']['name'] = tool
+    document['runs'][0]['results'][0]['locations'][0]['physicalLocation']['artifactLocation']['uri'] = uri
+    return sarif_bytes(document)
+
+
+def test_sarif_uri_decode_depth_at_just_under_at_and_just_over(project, tmp_path):
+    for layers in range(1, MAX_URI_DECODES + 3):
+        data = report_at(encoded('app.py', layers))
+        accepted = layers <= MAX_URI_DECODES
+        assert (read_or_refused(data) is not None) == accepted, f'{layers} layers'
+        code = import_report(project, tmp_path, data)[0]
+        # one layer is the file app.py (exit status 1: its finding fails the gate); more keep a `%` in the name of a file the
+        # project does not have, which the scan does not take as a clean result
+        assert code in ((1,) if layers == 1 else (1, 2) if accepted else (2,)), f'{layers} layers: exit status {code}'
+
+
+def test_sarif_uri_that_decodes_to_an_unsafe_path_at_any_depth_is_refused(fuzz, project, tmp_path):
+    unsafe = ['..', '../app.py', 'a/../app.py', '/app.py', 'a//b.py', 'C:app.py', 'a\\b.py', 'app.py.', 'app.py ', '\x00',
+              'app\u202e.py', '..\\app.py', '.']
+
+    def case(number, rng):
+        payload = rng.choice(unsafe)
+        layers = rng.randint(1, MAX_URI_DECODES + 3)
+        uri = encoded(payload, layers) if rng.random() < .7 else 'a%2f' * rng.randint(0, 2) + encoded(payload, layers)
+        data = report_at(uri)
+        assert read_or_refused(data) is None, f'{payload!r} at {layers} layers was read'
+        assert import_report(project, tmp_path, data)[0] == 2
+    fuzz.run('sarif uri decode', CASES, case)
+
+
+def test_sarif_uri_query_and_fragment_are_refused_but_escaped_ones_are_part_of_a_name(project, tmp_path):
+    for uri, accepted in (('app.py?x', False), ('app.py#x', False), ('app%3Fx.py', True), ('app%23x.py', True)):
+        assert (read_or_refused(report_at(uri)) is not None) == accepted, uri
+        (project / 'app?x.py').write_text(APP)
+        (project / 'app#x.py').write_text(APP)
+        assert import_report(project, tmp_path, report_at(uri))[0] in ((1,) if accepted else (2,)), uri
+
+
+# sast-triage's own SARIF: properties.priority decides the severity, through a table, for its own tool name only.
+def own_report(tool='sast-triage', priority='P1', path='app.py', level='error'):
+    document = sarif_document()
+    run = document['runs'][0]
+    run['tool']['driver']['name'] = tool
+    result = run['results'][0]
+    result['level'] = level
+    result['properties'] = {'priority': priority}
+    result['locations'][0]['physicalLocation']['artifactLocation']['uri'] = path
+    return document
+
+
+def test_a_priority_lowers_the_severity_only_for_the_own_tool_and_only_for_the_exact_values_the_table_has(fuzz, project, tmp_path):
+    """The failing report stays failing unless the table itself lowers it: P2 or P3 in runtime code, P3 in test code."""
+    names = ['sast-triage', 'sast-triage', 'sast-triage ', 'Sast-Triage', 'sast\u2011triage', 'sast-trіage', 'scanner', '']
+    priorities = ['P1', 'P2', 'P3', 'p1', 'p2', 'P1 ', ' P2', 'P２', 'P4', 'P0', 'P', '', 'P1\u200b', None, 1, True, ['P2'], {'P2': 1}]
+    paths = ['app.py', 'tests/app.py', 'test_app.py', 'src/app.py', 'Tests/app.py', 'app_test.py']
+
+    def case(number, rng):
+        tool, priority, path = rng.choice(names), rng.choice(priorities), rng.choice(paths)
+        document = own_report(tool, priority, path)
+        (project / path).parent.mkdir(exist_ok=True)
+        (project / path).write_text(APP)
+        data = sarif_bytes(document)
+        test_code = triage.is_test_path(path)
+        # HIGH in test code is P2 and does not fail the gate (analyzers/triage.py), so a test path is no bypass either
+        lowered = test_code or tool == 'sast-triage' and priority in ('P2', 'P3')
+        code = import_report(project, tmp_path, data)[0]
+        assert code in (EXIT if lowered else (1, 2)), f'exit status {code} for {tool!r} {priority!r} {path!r}'
+        seen.add((lowered, code))
+    seen = set()
+    fuzz.run('sarif own priority', 2 * CASES, case)
+    expect_outcomes(fuzz, seen, {(True, 0), (False, 1)})
+
+
 # ------------------------------------------------------------------ kind 2: the scanner's output
 
 def scanner_document():
@@ -632,7 +717,7 @@ class FakeGit:
 
     def __call__(self, command, **options):
         assert command[0] == 'git', command
-        args = command[10:]
+        args = command[command.index('diff.external=') + 1:]      # after git's own fixed options
         name = args[2] if args[0] == '-c' else args[0]
         key = {'diff': 'name-status' if '--name-status' in args else 'patch',
                'ls-files': 'ignored' if '--ignored' in args else 'others' if '--others' in args else 'cached'}.get(name, name)
@@ -685,6 +770,8 @@ def base_report(scenario):
 @pytest.fixture
 def git_scan(project, tmp_path, monkeypatch):
     """run(git, scenario) is the CLI's --import-sarif --base scan with scan_repo's git calls answered by `git`."""
+    (project / '.git').mkdir()                      # the work tree top scan_repo looks for before it runs git
+    (project / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
     (tmp_path / 'head.sarif').write_bytes(sarif_bytes(sarif_document()))
     (tmp_path / 'base.sarif').write_bytes(sarif_bytes(base_report('B')))
 
@@ -930,6 +1017,11 @@ def test_a_patch_that_does_not_parse_leaves_every_finding_in_the_file_new(fuzz, 
     fuzz.run('git unparsable patch', CASES, case)
 
 
+def test_a_base_in_a_folder_that_is_no_git_work_tree_is_refused_with_exit_status_2(git_scan, project):
+    shutil.rmtree(project / '.git')
+    assert git_scan(render(git_bundle(Fuzz(SEED).rng('no work tree', 0), 'B')))[0] == 2
+
+
 def test_the_base_file_size_limit_at_just_under_at_and_just_over(git_scan):
     """stage_base() leaves out a base file over MAX_FILE_BYTES, so its finding counts as new (exit status 1)."""
     pad = lambda size: (BASE_UNCHANGED.encode() + b'#' * (size - len(BASE_UNCHANGED.encode())))
@@ -964,6 +1056,7 @@ def test_git_output_gate_bypass_property(fuzz, git_scan):
 
 # ------------------------------------------------------------------ kind 4: the findings store
 
+ADOPT = 3        # the index of `--adopt-baseline` in Store.actions below
 STORE_ARGS = ('--store', None, '--repository', 'acme/web')
 REASON = ('--reason', 'checked', '--actor', 'alice')
 
@@ -1082,6 +1175,7 @@ def drive_store(fuzz, store, count=CASES):
         def case(number, rng):
             mutate_store(rng, store, kind, number)
             check_store(store, rng=rng)
+            check_store(store, action=ADOPT)       # every damaged state also meets the baseline check
         return case
 
     for kind in ('malformed', 'wrong-type', 'nested', 'lookalike'):
@@ -1323,6 +1417,8 @@ def fuzz_property_source(fuzz, source, count=2 * CASES, label='source gate'):
 def source_base_scan(source):
     """The imported --base scan whose finding is on line 4, unchanged since the base version, which has `eval(y)` there."""
     root = source.root
+    (root / '.git').mkdir(exist_ok=True)
+    (root / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
     git = FakeGit(listing=listing_bytes([['M', 'app.py']]), patch=CHANGED_LINE_1, base=BASE_FAILING.encode())
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(scan_repo.subprocess, 'run', git)
@@ -1532,9 +1628,18 @@ COVERED = {
     'analyzers/finding_store.py:_read_store': 'store', 'analyzers/finding_store.py:_record': 'store',
     'analyzers/finding_store.py:_decide': 'store', 'analyzers/finding_store.py:accept_risk': 'store',
     'analyzers/finding_store.py:revoke_risk': 'store', 'analyzers/finding_store.py:adopt_baseline': 'store',
-    'analyzers/finding_store.py:open_findings': 'store',
+    'analyzers/finding_store.py:open_findings': 'store', 'analyzers/finding_store.py:_adoptable': 'store',
+    'analyzers/semgrep_runner.py:_rows': 'source',
 }
 EXCLUDED = {
+    'scan_repo.py:folder_handle': 'opens the folder of an output file the person running the scan named: an output they chose, '
+                                  'not input to the scan (options are out of F-5.6)',
+    'scan_repo.py:staged': 'writes an output file the person running the scan named: an output they chose, not input to the scan '
+                           '(options are out of F-5.6)',
+    'scan_repo.py:has_other_name': 'lists the scanned folder to find another name for an output file the person running the scan '
+                                   'named: an output they chose (options are out of F-5.6)',
+    'scan_repo.py:read_back': 'reads the --markdown file the person running the scan named, to put it back after an error: an '
+                              'output they chose, not input to the scan (options are out of F-5.6)',
     'scan_repo.py:write_outputs': 'reads the --markdown file the person running the scan named, to put it back after an '
                                   'error: an output they chose, not input to the scan (options are out of F-5.6)',
     'analyzers/finding_store.py:_migrate': 'runs MIGRATIONS, statements written in this project, after _check has validated '
