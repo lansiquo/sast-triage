@@ -126,6 +126,17 @@ def is_work_tree_top(folder: Path) -> bool:
     return is_mode(folder / '.git', stat.S_ISREG) or is_mode(folder / '.git' / 'HEAD', stat.S_ISREG)
 
 
+def work_tree_top(root: Path):
+    """The top folder of the git work tree `root` is in: the nearest of `root` and the folders above it that
+    is_work_tree_top(), or None. A .git that can't be checked raises Unchecked.
+
+    sast-triage finds it itself, not through git's discovery, which also takes a folder holding a bare
+    repository's HEAD, objects and refs for a repository: files committed into a scanned folder can't become
+    the repository git reads, since git never checks out a path named .git.
+    """
+    return next((folder for folder in (root, *root.parents) if is_work_tree_top(folder)), None)
+
+
 def linked_folder(file: Path):
     """For a symbolic link: '/' when it leads to a folder, '' when it can't be followed (a link loop), else None.
 
@@ -156,19 +167,40 @@ def git_refusal(what, error):
     return f'error: {what}, no result issued.\n{log_safe(str(error), lines=True)}'
 
 
+# The environment variables that would make git read another repository, index or object store than the one
+# git() names: git() leaves them out.
+GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_IMPLICIT_WORK_TREE', 'GIT_NAMESPACE', 'GIT_SHALLOW_FILE',
+                'GIT_GRAFT_FILE', 'GIT_PREFIX')
+
+
 def git(root: Path, *args: str, binary: bool = False, strict: bool = False):
-    """Run git in the project without external diff drivers, text conversion or pagers.
+    """Run git in the repository of the work tree `root` is in, without external diff drivers, text conversion,
+    pagers or transports.
 
     Returns its output as text, or as bytes with binary=True (for file contents and the -z list of names).
     With strict=True a warning fails like an error: git still exits 0 when it warns.
     """
     try:
-        # The project's own git config must not run anything: no fsmonitor hook, no external diff.
+        top = work_tree_top(root)
+    except Unchecked as error:
+        raise DiffError(f'cannot check for a .git folder: {error.reason}') from error
+    if top is None:
+        raise DiffError(f'not a git repository: no .git in {root} or a folder above it')
+    # git reads only the repository named here, never one it would discover from `root` or one the environment
+    # names (GIT_LOCATION).
+    inherited = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+    try:
+        # The project's own git config must not run anything: no fsmonitor hook, no external diff, and no
+        # transport (an empty GIT_ALLOW_PROTOCOL allows none), so no lazy fetch from a promisor remote can start
+        # one, its ssh command or a remote helper; GIT_NO_LAZY_FETCH stops git 2.45 and later from trying.
         # --literal-pathspecs: a changed file's name is read as that name, never as pathspec magic or a glob.
-        result = subprocess.run(['git', '--literal-pathspecs', '-C', str(root), '-c', 'core.quotepath=off',
+        result = subprocess.run(['git', '--literal-pathspecs', f'--git-dir={top / ".git"}', f'--work-tree={top}',
+                                 '-C', str(root), '-c', 'core.quotepath=off',
                                  '-c', 'core.fsmonitor=', '-c', 'diff.external=', *args],
                                 capture_output=True, text=not binary, timeout=120,
-                                env={**os.environ, 'GIT_PAGER': 'cat', 'GIT_EXTERNAL_DIFF': ''})
+                                env={**inherited, 'GIT_PAGER': 'cat', 'GIT_EXTERNAL_DIFF': '',
+                                     'GIT_ALLOW_PROTOCOL': '', 'GIT_NO_LAZY_FETCH': '1'})
     except (OSError, subprocess.TimeoutExpired) as error:
         raise DiffError(f'git failed: {error}') from error
     except UnicodeDecodeError as error:   # text output is decoded strictly, so it never reaches the scan garbled
@@ -419,7 +451,7 @@ def source_files(root: Path):
         raise error   # a folder that can't be listed must not be skipped silently
 
     found, skipped = [], set()
-    if not any(is_work_tree_top(folder) for folder in (root, *root.parents)):
+    if work_tree_top(root) is None:
         reason = environment(root)
         if reason:   # the scan root itself: nothing in it is read
             return [], [('./', reason)]

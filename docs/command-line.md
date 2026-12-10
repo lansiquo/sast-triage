@@ -125,6 +125,18 @@ matches them, and untracked files git does not ignore. A folder git ignores, suc
 output, is not scanned; a submodule or nested repository is not either. If git fails, the scan stops with
 exit status 2. Outside a work tree every other folder is read.
 
+Every git command reads one repository: the work tree's whose top folder is the nearest of `DIRECTORY` and
+the folders above it with a `.git` (a folder, or the `.git` file of a linked work tree or a submodule).
+sast-triage finds that folder itself and names it to git with `--git-dir` and `--work-tree`, so files in the
+scanned folders never become the repository git reads, whatever they hold, and `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE` and git's other variables that name a repository, index or object store are not passed on.
+`--base` outside a work tree stops with exit status 2. No setting in the checkout's git config can start a
+fetch or another program: an empty `GIT_ALLOW_PROTOCOL` allows no transport, `GIT_NO_LAZY_FETCH=1` also stops
+a partial clone's lazy fetch where git reads it, and fsmonitor, external diff and text conversion are off.
+Semgrep runs git in its own folder of copied files and in its installed package folder. sast-triage sets
+`GIT_DIR` to the null device for Semgrep, so git looks in no folder for a repository and every git command
+Semgrep runs finds none, whatever the path of those folders or of `TMPDIR`.
+
 Symbolic links are never followed. A link with a Python, JavaScript or TypeScript file name (whatever it
 leads to, or if it leads nowhere), a link to a folder, a link loop (a link that leads back to itself, which
 might be a folder) and a file reached through a linked folder are skipped and named with the reason
