@@ -15,8 +15,11 @@ def no_network(monkeypatch):
 
 # Seeded generated cases (F-5.6). One case is one `random.Random` seeded from the run's seed, a label and the case
 # number, so any case replays alone: FUZZ_SEED=<seed> FUZZ_CASE=<number> python -m pytest tests/test_parser_fuzz.py
+import ctypes
 import random
 import signal
+import threading
+import time
 
 
 class FuzzHang(Exception):
@@ -45,21 +48,41 @@ class Fuzz:
                 self.one(label, number, case)
 
     def one(self, label, number, case):
+        """One case, with its time limit enforced two ways: an alarm that interrupts a Python loop, a regular expression or
+        a wait (scan_repo's own --timeout replaces that alarm while it runs, so a case that goes through it is not covered
+        by it), and a watchdog thread plus a clock check after the case returns, which scan_repo cannot replace."""
         def hang(signum, frame):
             raise FuzzHang(f'no result within {self.seconds} seconds')
 
         where = f'seed={self.seed} case={number} [{label}]'
+        main = threading.get_ident()
+        finished = threading.Event()
+        expired = []
+
+        def watchdog():
+            if not finished.wait(self.seconds):
+                expired.append(True)
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(main), ctypes.py_object(FuzzHang))
+
         previous = signal.signal(signal.SIGALRM, hang)
         signal.setitimer(signal.ITIMER_REAL, self.seconds)
+        thread = threading.Thread(target=watchdog, daemon=True)
+        started = time.monotonic()
+        thread.start()
         try:
             case(number, self.rng(label, number))
+            if time.monotonic() - started > self.seconds:
+                raise FuzzHang(f'no result within {self.seconds} seconds')
         except AssertionError as error:
             raise AssertionError(f'{where}: {error}') from None
         except FuzzHang as error:
-            raise AssertionError(f'{where}: hang: {error}') from None
+            raise AssertionError(f'{where}: hang: {str(error) or f"no result within {self.seconds} seconds"}') from None
         except Exception as error:   # a crash: no parser may raise anything but its own error
             raise AssertionError(f'{where}: crash: {type(error).__name__}: {str(error)[:300]}') from error
         finally:
+            finished.set()
+            thread.join()
+            if expired:      # the exception may be pending still: clear it
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(main), None)
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
-

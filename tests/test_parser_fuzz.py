@@ -13,6 +13,7 @@ The generators are the standard library's random.Random, seeded from SEED below 
 import ast
 import contextlib
 import functools
+import hashlib
 import importlib
 import copy
 import io
@@ -23,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +45,7 @@ EXIT = (0, 1, 2)
 
 # ------------------------------------------------------------------ shared building blocks
 
+HEAD_LINE = '    return eval(x)'     # the finding's line, line 4 of APP
 APP = 'import os\n\ndef run(x):\n    return eval(x)\n\n\nprint(run("1"))\n'      # line 4 is the finding
 LOOKALIKES = ['​', '‍', '⁠', '﻿', '‮', '⁦', '؜', 'е', 'а', 'ｅ',
               ' ', ' ', '́', '\x00', '\x1b', '\x85', ' ']
@@ -56,6 +59,26 @@ def other_type(rng, value):
     kind = type(value)
     choices = [v for v in JSON_VALUES.values() if type(v) is not kind or (kind is bool and v is not value)]
     return copy.deepcopy(rng.choice(choices))
+
+
+JSON_KINDS = {'null': [None], 'boolean': [True, False], 'integer': [0, 7, -1, 10 ** 30], 'float': [1.5, 0.0],
+              'string': ['x', '', '   '], 'array': [[], [None], ['x']], 'object': [{}, {'a': 1}]}
+
+
+def json_kind(value):
+    return ('null' if value is None else 'boolean' if isinstance(value, bool) else 'integer' if isinstance(value, int)
+            else 'float' if isinstance(value, float) else 'string' if isinstance(value, str)
+            else 'array' if isinstance(value, list) else 'object')
+
+
+def every_other_type(document):
+    """[(path, kind)]: each field of `document`, in document order, once for every JSON type other than its own."""
+    return [(path, kind) for path in node_paths(document) if path for kind in JSON_KINDS if kind != json_kind(at(document, path))]
+
+
+def wrong_type_count(document, count):
+    """How many cases a wrong-type driver runs: `count`, or every field with every other type if that is more."""
+    return max(count, len(every_other_type(document))) if count >= CASES else count
 
 
 def node_paths(value, prefix=()):
@@ -352,6 +375,13 @@ def sarif_mutation(rng, document, number):
     return put(document, target, sprinkle(rng, value if isinstance(value, str) else 'fail'))
 
 
+def boundaries(label, cases, check):
+    """check(case) for each of the limit `cases`, as numbered seeded cases, so that a failure names its seed and case
+    number (and FUZZ_CASE replays it) like every generated one. A boundary case may be large, so it gets 30 seconds."""
+    base = seeded()
+    Fuzz(base.seed, base.only, seconds=30).run(label, len(cases), lambda number, rng: check(cases[number]))
+
+
 def sarif_gate_property(fuzz, project, tmp_path, count=2 * CASES, label='sarif gate'):
     """No generated mutation of a failing report passes the gate unless it removes the finding itself."""
     start = sarif_document()
@@ -378,9 +408,8 @@ def drive_sarif(fuzz, project, tmp_path, count=CASES):
         check_report(project, tmp_path, corrupt_bytes(rng, data))
 
     def wrong_type(number, rng):
-        paths = [p for p in node_paths(valid) if p]
-        path = paths[number % len(paths)]     # each field in turn
-        outcome, code = check_report(project, tmp_path, sarif_bytes(put(valid, path, other_type(rng, at(valid, path)))))
+        path, kind = replacements[number % len(replacements)]       # each field in turn, with each other type in turn
+        check_report(project, tmp_path, sarif_bytes(put(valid, path, copy.deepcopy(rng.choice(JSON_KINDS[kind])))))
 
     def nested(number, rng):
         raw, depth = sarif_nested(rng)
@@ -391,7 +420,8 @@ def drive_sarif(fuzz, project, tmp_path, count=CASES):
         check_report(project, tmp_path, sarif_lookalike(rng, valid))
 
     fuzz.run('sarif malformed', count, malformed)
-    fuzz.run('sarif wrong-type', count, wrong_type)
+    replacements = every_other_type(valid)
+    fuzz.run('sarif wrong-type', wrong_type_count(valid, count), wrong_type)
     fuzz.run('sarif nested', count, nested)
     fuzz.run('sarif lookalike', count, lookalike)
 
@@ -401,13 +431,15 @@ def test_sarif_report_generated_cases(fuzz, project, tmp_path):
 
 
 def test_sarif_report_limits_at_just_under_at_and_just_over(project, tmp_path):
-    for name, data, accepted in sarif_limit_cases():
+    def check(case):
+        name, data, accepted = case
         assert (read_or_refused(data) is not None) == accepted, name
         code, out, _ = import_report(project, tmp_path, data)
         if not accepted:
             assert code == 2, f'{name}: exit status {code}'
         else:
             assert code in EXIT, name
+    boundaries('sarif limits', sarif_limit_cases(), check)
 
 
 def test_sarif_refusals_fail_closed_with_exit_status_2(fuzz, project, tmp_path):
@@ -444,7 +476,7 @@ def report_at(uri, tool='scanner'):
 
 
 def test_sarif_uri_decode_depth_at_just_under_at_and_just_over(project, tmp_path):
-    for layers in range(1, MAX_URI_DECODES + 3):
+    def check(layers):
         data = report_at(encoded('app.py', layers))
         accepted = layers <= MAX_URI_DECODES
         assert (read_or_refused(data) is not None) == accepted, f'{layers} layers'
@@ -452,6 +484,7 @@ def test_sarif_uri_decode_depth_at_just_under_at_and_just_over(project, tmp_path
         # one layer is the file app.py (exit status 1: its finding fails the gate); more keep a `%` in the name of a file the
         # project does not have, which the scan does not take as a clean result
         assert code in ((1,) if layers == 1 else (1, 2) if accepted else (2,)), f'{layers} layers: exit status {code}'
+    boundaries('sarif uri decode depth', list(range(1, MAX_URI_DECODES + 3)), check)
 
 
 def test_sarif_uri_that_decodes_to_an_unsafe_path_at_any_depth_is_refused(fuzz, project, tmp_path):
@@ -469,11 +502,14 @@ def test_sarif_uri_that_decodes_to_an_unsafe_path_at_any_depth_is_refused(fuzz, 
 
 
 def test_sarif_uri_query_and_fragment_are_refused_but_escaped_ones_are_part_of_a_name(project, tmp_path):
-    for uri, accepted in (('app.py?x', False), ('app.py#x', False), ('app%3Fx.py', True), ('app%23x.py', True)):
+    (project / 'app?x.py').write_text(APP)
+    (project / 'app#x.py').write_text(APP)
+
+    def check(case):
+        uri, accepted = case
         assert (read_or_refused(report_at(uri)) is not None) == accepted, uri
-        (project / 'app?x.py').write_text(APP)
-        (project / 'app#x.py').write_text(APP)
         assert import_report(project, tmp_path, report_at(uri))[0] in ((1,) if accepted else (2,)), uri
+    boundaries('sarif uri query', [('app.py?x', False), ('app.py#x', False), ('app%3Fx.py', True), ('app%23x.py', True)], check)
 
 
 # sast-triage's own SARIF: properties.priority decides the severity, through a table, for its own tool name only.
@@ -587,9 +623,8 @@ def drive_scanner(fuzz, scanner, count=CASES):
         check_scanner(scanner, corrupt_bytes(rng, data), rng.choice(codes))
 
     def wrong_type(number, rng):
-        paths = [p for p in node_paths(valid) if p]
-        path = paths[number % len(paths)]     # each field in turn
-        check_scanner(scanner, json.dumps(put(valid, path, other_type(rng, at(valid, path)))), rng.choice(codes[:5]))
+        path, kind = replacements[number % len(replacements)]
+        check_scanner(scanner, json.dumps(put(valid, path, copy.deepcopy(rng.choice(JSON_KINDS[kind])))), rng.choice(codes[:5]))
 
     def nested(number, rng):
         levels = rng.choice([1, 5, 10, 25, 50, 100])
@@ -601,7 +636,8 @@ def drive_scanner(fuzz, scanner, count=CASES):
         check_scanner(scanner, scanner_lookalike(rng, valid), rng.choice((0, 1, 1)))
 
     fuzz.run('scanner malformed', count, malformed)
-    fuzz.run('scanner wrong-type', count, wrong_type)
+    replacements = every_other_type(valid)
+    fuzz.run('scanner wrong-type', wrong_type_count(valid, count), wrong_type)
     fuzz.run('scanner nested', count, nested)
     fuzz.run('scanner lookalike', count, lookalike)
 
@@ -613,10 +649,12 @@ def test_scanner_output_generated_cases(fuzz, scanner):
 def test_scanner_output_limit_at_just_under_at_and_just_over(scanner):
     maximum = 8 * 1024 * 1024        # the bound _bounded_container_run keeps on stdout and stderr together
     data = json.dumps(scanner_document()).encode()
-    for delta, accepted in ((-1, True), (0, True), (1, False)):
+    def check(case):
+        delta, accepted = case
         refused, code = check_scanner(scanner, data + b' ' * (maximum + delta - len(data)), 1)
         assert refused is not accepted, f'{delta:+d} bytes'
         assert code == (1 if accepted else 2), f'{delta:+d} bytes: exit status {code}'
+    boundaries('scanner output limit', [(-1, True), (0, True), (1, False)], check)
 
 
 LOWER_SEVERITIES = ('MEDIUM', 'LOW', 'INFO', 'WARNING', 'WARN')
@@ -804,16 +842,18 @@ def strict_listing(listing):
     return changed
 
 
-def strict_added(patch):
-    """The new line numbers `patch` adds, or None when it is not a unified diff with exact hunk counts, in order, with
-    the same offset between the old and new file at the start of each hunk: one header line, then hunks."""
+def strict_patch(patch):
+    """(the new line numbers `patch` adds, {new line: old line} of the lines it leaves unchanged inside its hunks, and the
+    list of (last new line of a hunk, old lines minus new lines of it)), or None when it is not a unified diff with exact
+    hunk counts, in order, with the same offset between the old and new file at the start of each hunk: one header line,
+    then hunks."""
     rows = patch.split('\n')
     if rows[-1] == '':
         rows.pop()
     first = next((i for i, row in enumerate(rows) if row.startswith('@@')), None)
     if not first:
         return None
-    added, old, new, index = set(), 1, 1, first
+    added, context, shifts, old, new, index = set(), {}, [], 1, 1, first
     while index < len(rows):
         match = re.fullmatch(r'@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@', rows[index])
         if not match:
@@ -823,6 +863,7 @@ def strict_added(patch):
         if new_start < new or old_start - new_start != old - new:
             return None
         old, new, index = old_start, new_start, index + 1
+        shifts.append((new_start + new_count - 1, old_count - new_count))
         while old_count or new_count:
             row = rows[index] if index < len(rows) else None
             if row is None:
@@ -834,6 +875,7 @@ def strict_added(patch):
                 added.add(new)
                 new, new_count = new + 1, new_count - 1
             elif row[:1] == ' ' and old_count and new_count:
+                context[new] = old
                 old, new, old_count, new_count = old + 1, new + 1, old_count - 1, new_count - 1
             elif row[:1] == '-' and old_count:
                 old, old_count = old + 1, old_count - 1
@@ -842,7 +884,25 @@ def strict_added(patch):
             index += 1
         while index < len(rows) and rows[index].startswith('\\'):
             index += 1
-    return added
+    return added, context, shifts
+
+
+def strict_added(patch):
+    """The new line numbers `patch` adds, or None when it is not a strict unified diff (strict_patch)."""
+    parsed = strict_patch(patch)
+    return None if parsed is None else parsed[0]
+
+
+def strict_old_line(patch, line):
+    """The line of the base file that the head file's `line` is, by a strict patch, when the patch leaves it unchanged;
+    None when the patch adds it or is not a strict unified diff."""
+    parsed = strict_patch(patch)
+    if parsed is None or line in parsed[0]:
+        return None
+    added, context, shifts = parsed
+    if line in context:
+        return context[line]
+    return line + sum(shift for last, shift in shifts if last < line)
 
 
 def strict_names(listing):
@@ -854,11 +914,20 @@ def strict_names(listing):
     return None if not all(names) else set(names)
 
 
-def git_removes_finding(listing, patch):
-    """True when git's answers state, by the strict formats above, that app.py did not change or that line 4 was not
-    one of the lines the change added (the finding is then pre-existing or out of the changes)."""
-    changed, added = strict_listing(listing), strict_added(patch) if isinstance(patch, str) else None
-    return (changed is not None and 'app.py' not in changed) or (added is not None and 4 not in added)
+def git_removes_finding(listing, patch, base):
+    """True when git's answers state, by the strict formats above, that app.py did not change, or that line 4 (head text
+    `HEAD_LINE`) is one line the change leaves as it was, which the base file (strictly decoded) has with the same
+    covered text at the line the patch maps it to: the finding is then pre-existing. A line the base file does not hold,
+    holds differently, or cannot be decoded, is no removal."""
+    changed = strict_listing(listing)
+    if changed is not None and 'app.py' not in changed:
+        return True
+    old = strict_old_line(patch, 4) if isinstance(patch, str) else None
+    try:
+        rows = base.decode('utf-8').split('\n') if isinstance(base, bytes) and old else []
+    except UnicodeDecodeError:
+        return False
+    return old is not None and 0 < old <= len(rows) and covered(rows[old - 1]) == covered(HEAD_LINE)
 
 
 def lexical(rng):
@@ -879,28 +948,25 @@ def render(bundle):
                    base=bundle['base'], codes=bundle['codes'], stderr=bundle['stderr'], raises=bundle['raises'])
 
 
-def mutate_bundle(rng, bundle, kind, gate=False):
-    """One change of the class `kind` to a valid answer set. With `gate`, a status field is only ever changed to another
-    status git writes (A, M, T or D), and a name to one git could list."""
+def mutate_bundle(rng, bundle, kind):
+    """One change of the class `kind` to a valid answer set; a status may become any value, an unknown one included."""
     entry, hunk = rng.choice(bundle['entries']), rng.choice(bundle['hunks'])
     if kind == 'wrong-type':
-        wrong_type_field(rng, bundle, entry, hunk, gate)
+        wrong_type_field(rng, bundle, entry, hunk)
     elif kind == 'nested':
         nested_answers(rng, bundle)
     elif kind == 'lookalike':
-        lookalike_answers(rng, bundle, entry, hunk, gate)
+        lookalike_answers(rng, bundle, entry, hunk)
     else:
-        failing_git(rng, bundle, gate)
+        failing_git(rng, bundle)
     return bundle
 
 
-def wrong_type_field(rng, bundle, entry, hunk, gate):
+def wrong_type_field(rng, bundle, entry, hunk):
     """One field in turn, replaced by a value of another lexical type."""
     field = rng.choice(['status', 'path', 'old-start', 'old-count', 'new-start', 'new-count', 'row', 'header'])
     value = lexical(rng)
     if field in ('status', 'path'):
-        if gate:
-            value = rng.choice('AMTD') if field == 'status' else value if value.strip('\0') else 'x'
         entry[0 if field == 'status' else -1] = value
     elif field == 'row':
         row = rng.randrange(len(hunk[4]))
@@ -923,13 +989,13 @@ def nested_answers(rng, bundle):
         bundle['entries'] += [['M', f'dir{i}/f{i}.py'] for i in range(depth)]
 
 
-def lookalike_answers(rng, bundle, entry, hunk, gate):
+def lookalike_answers(rng, bundle, entry, hunk):
     """Names and numbers that differ from valid ones by case, space or invisible text; duplicated entries and hunks."""
     mode = rng.randrange(5)
     if mode == 0:
         entry[-1] = sprinkle(rng, entry[-1]).replace('\x00', '')      # a name never holds the listing's separator
     elif mode == 1:
-        entry[0] = rng.choice('AMTD') if gate else sprinkle(rng, entry[0])
+        entry[0] = sprinkle(rng, entry[0])
     elif mode == 2:
         bundle['entries'].append(list(entry))
     elif mode == 3:
@@ -940,7 +1006,7 @@ def lookalike_answers(rng, bundle, entry, hunk, gate):
             sprinkle(rng, hunk[4][row])
 
 
-def failing_git(rng, bundle, gate):
+def failing_git(rng, bundle):
     """Git's own failure modes: a failing exit status, warnings on stderr, a timeout, a cut-short answer."""
     mode = rng.randrange(6)
     key = rng.choice(['name-status', 'patch', 'show', 'rev-parse', 'merge-base'])
@@ -952,7 +1018,7 @@ def failing_git(rng, bundle, gate):
         bundle['raises'][key] = rng.choice([subprocess.TimeoutExpired('git', 120), OSError('no git'), PermissionError('denied')])
     elif mode == 3:
         bundle['hunks'][0][4].pop()
-    elif mode == 4 and not gate:
+    elif mode == 4:
         bundle['entries'][0].pop(rng.randrange(len(bundle['entries'][0])))
     else:
         bundle['header'] = []
@@ -1025,10 +1091,12 @@ def test_a_base_in_a_folder_that_is_no_git_work_tree_is_refused_with_exit_status
 def test_the_base_file_size_limit_at_just_under_at_and_just_over(git_scan):
     """stage_base() leaves out a base file over MAX_FILE_BYTES, so its finding counts as new (exit status 1)."""
     pad = lambda size: (BASE_UNCHANGED.encode() + b'#' * (size - len(BASE_UNCHANGED.encode())))
-    for delta, expected in ((-1, 0), (0, 0), (1, 1)):
+    def check(case):
+        delta, expected = case
         git = render(git_bundle(None, 'B'))
         git.answers['show'] = pad(scan_repo.MAX_FILE_BYTES + delta)
         assert git_scan(git)[0] == expected, f'{delta:+d} bytes'
+    boundaries('base file size limit', [(-1, 0), (0, 0), (1, 1)], check)
 
 
 def git_gate_property(fuzz, git_scan, count=2 * CASES, label='git gate'):
@@ -1037,11 +1105,11 @@ def git_gate_property(fuzz, git_scan, count=2 * CASES, label='git gate'):
     def case(number, rng):
         bundle = git_bundle(rng, 'A')
         kind = ('wrong-type', 'lookalike', 'malformed', 'nested')[number % 4]
-        git = render(mutate_bundle(rng, bundle, kind, gate=True))
+        git = render(mutate_bundle(rng, bundle, kind))
         if rng.random() < .3:
             git = corrupt_git(rng, git, ('patch', 'show'))
         code = git_scan(git)[0]
-        removed = git_removes_finding(git.answers['name-status'], git.answers['patch'])
+        removed = git_removes_finding(git.answers['name-status'], git.answers['patch'], git.answers['show'])
         seen.add((removed, code))
         assert code in (EXIT if removed else (1, 2)), \
             f'exit status {code} for answers that do not remove the finding: {git.answers["name-status"]!r} {git.answers["patch"]!r}'
@@ -1057,12 +1125,13 @@ def test_git_output_gate_bypass_property(fuzz, git_scan):
 # ------------------------------------------------------------------ kind 4: the findings store
 
 ADOPT = 3        # the index of `--adopt-baseline` in Store.actions below
+STORE_NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)      # the clock of every store case
 STORE_ARGS = ('--store', None, '--repository', 'acme/web')
 REASON = ('--reason', 'checked', '--actor', 'alice')
 
 
 @pytest.fixture
-def stored(tmp_path):
+def stored(tmp_path, monkeypatch):
     """A store of one imported run whose only finding has had its risk accepted and then revoked, and the command
     lines that use it. fresh() copies the pristine file for each case."""
     project = tmp_path / 'work-tree'
@@ -1073,11 +1142,19 @@ def stored(tmp_path):
     report = tmp_path / 'stored-report.sarif'
     report.write_bytes(sarif_bytes(sarif_document()))
     pristine = tmp_path / 'pristine.db'
-    until = (datetime.now(timezone.utc) + timedelta(days=30)).strftime('%Y-%m-%d')
+    monkeypatch.setattr(finding_store, 'utc_now', lambda: STORE_NOW)      # every stored time, and so every case, repeats
+    until = (STORE_NOW + timedelta(days=30)).strftime('%Y-%m-%d')
     scan_args = (project, '--import-sarif', report, '--json')
     assert cli(*scan_args, '--store', pristine, '--repository', 'acme/web')[0] == 1
     assert cli(project, '--store', pristine, '--repository', 'acme/web', '--accept-risk', '1', '--until', until, *REASON)[0] == 0
     assert cli(project, '--store', pristine, '--repository', 'acme/web', '--revoke-risk', '1', *REASON)[0] == 0
+    with closing(sqlite3.connect(pristine)) as db:       # a baseline row too, so that its columns hold values to damage
+        db.execute('INSERT INTO baselines (repository, scope, run_id, actor, adopted_at) VALUES (?, ?, ?, ?, ?)',
+                   ('acme/web', 'imported reports', 1, 'carol', finding_store.stamp(STORE_NOW)))
+        db.commit()
+    with closing(sqlite3.connect(pristine)) as db:
+        empty = [t for t in finding_store.STORED_COLUMNS if db.execute(f'SELECT count(*) FROM {t}').fetchone()[0] == 0]
+    assert not empty, f'the starting store has no row in {empty}: there is nothing to damage there'
 
     class Store:
         path = tmp_path / 'case.db'
@@ -1121,10 +1198,26 @@ def check_store(store, action=None, rng=None):
     return code
 
 
+SQLITE_TYPES = {'null': [None], 'integer': [0, 1, -1, 10 ** 18], 'real': [1.5, 0.0, -2.5], 'text': ['text', '', ' '],
+                'blob': [b'blob', b'']}
+
+
+def store_columns():
+    """[(table, column)]: every column the store checks, those of the current schema included (ADDED_COLUMNS)."""
+    tables = {table: dict(fields) for table, fields in finding_store.STORED_COLUMNS.items()}
+    for added_to, added in finding_store.ADDED_COLUMNS.values():
+        tables[added_to].update(added)
+    return [(table, column) for table, fields in tables.items() for column in fields]
+
+
+def store_replacements():
+    return [(table, column, sqlite_type) for table, column in store_columns() for sqlite_type in SQLITE_TYPES]
+
+
 def mutate_store(rng, store, kind, number):
     """A fresh store with one change of the class `kind`; returns its path."""
     from test_finding_store import damage_column
-    columns = [(table, column) for table, fields in finding_store.STORED_COLUMNS.items() for column in fields]
+    columns = store_columns()
     table, column = columns[number % len(columns)]
     if kind == 'malformed':
         path = store.fresh()
@@ -1147,8 +1240,9 @@ def mutate_store(rng, store, kind, number):
             data[rng.randrange(len(data)):rng.randrange(len(data))] = b''
         path.write_bytes(bytes(data))
         return path
-    if kind == 'wrong-type':           # each field in turn: the other SQLite types
-        value = rng.choice([None, 0, 1.5, 'text', b'blob', '', ' ', -1, 10 ** 18])
+    if kind == 'wrong-type':           # each field in turn, with each SQLite type in turn
+        table, column, sqlite_type = store_replacements()[number % len(store_replacements())]
+        value = rng.choice(SQLITE_TYPES[sqlite_type])
         path = store.fresh()
         damage_column(path, table, column, 'null' if value is None else 'set', value)
         return path
@@ -1179,7 +1273,8 @@ def drive_store(fuzz, store, count=CASES):
         return case
 
     for kind in ('malformed', 'wrong-type', 'nested', 'lookalike'):
-        fuzz.run(f'store {kind}', count, make(kind))
+        fuzz.run(f'store {kind}', max(count, len(store_replacements())) if kind == 'wrong-type' and count >= CASES else count,
+                 make(kind))
 
 
 def test_store_generated_cases(fuzz, stored):
@@ -1189,16 +1284,22 @@ def test_store_generated_cases(fuzz, stored):
 def test_store_declared_limits_at_just_under_at_and_just_over(stored):
     """The schema version and the largest whole number a stored count or id may hold, just under, at and over."""
     version = finding_store.SCHEMA_VERSION
-    for delta in (-1, 0, 1):
-        damaged(stored, lambda db: db.execute(f'PRAGMA user_version = {version + delta}'))
+
+    def count(db, value):
+        db.execute('CREATE TABLE r AS SELECT * FROM runs')
+        db.execute('DROP TABLE runs')
+        db.execute('ALTER TABLE r RENAME TO runs')
+        db.execute('UPDATE runs SET unidentified = ?', (value,) if value < 2 ** 63 else (float(value),))
+
+    def check(case):
+        kind, value, accepted = case
+        damaged(stored, (lambda db: db.execute(f'PRAGMA user_version = {value}')) if kind == 'version' else
+                (lambda db: count(db, value)))
         code = check_store(stored, 1)
-        assert (code == 0) == (delta == 0), f'schema version {version + delta}: exit status {code}'
-    for value, accepted in ((2 ** 63 - 3, True), (2 ** 63 - 2, True), (2 ** 63 - 1, False), (2 ** 63, False)):
-        damaged(stored, lambda db: (db.execute('CREATE TABLE r AS SELECT * FROM runs'), db.execute('DROP TABLE runs'),
-                                    db.execute('ALTER TABLE r RENAME TO runs'), db.execute('UPDATE runs SET unidentified = ?',
-                                                                                             (value,) if value < 2 ** 63 else (float(value),))))
-        code = check_store(stored, 1)
-        assert (code == 0) == accepted, f'stored count {value}: exit status {code}'
+        assert (code == 0) == accepted, f'stored {kind} {value}: exit status {code}'
+    boundaries('store limits', [('version', version + d, d == 0) for d in (-1, 0, 1)] +
+               [('count', v, ok) for v, ok in ((2 ** 63 - 3, True), (2 ** 63 - 2, True), (2 ** 63 - 1, False), (2 ** 63, False))],
+               check)
 
 
 def store_states_decision(path, now):
@@ -1230,7 +1331,7 @@ def store_gate_property(fuzz, store, count=2 * CASES, label='store gate'):
                 db.commit()
         else:
             mutate_store(rng, store, ('wrong-type', 'lookalike', 'malformed', 'nested')[number % 4], number)
-        decides = store_states_decision(store.path, datetime.now(timezone.utc))
+        decides = store_states_decision(store.path, STORE_NOW)
         code = store.run(0)[0]
         seen.add((decides, code))
         assert code in (EXIT if decides else (1, 2)), f'exit status {code} for a store that states no decision'
@@ -1383,9 +1484,11 @@ def test_source_bytes_generated_cases(fuzz, source):
 
 def test_source_file_size_limit_at_just_under_at_and_just_over(source):
     """A source file over the 1 MiB per-file limit is refused (exit status 2); a file at the limit is read."""
-    for delta, expected in ((-1, 1), (0, 1), (1, 2)):
+    def check(case):
+        delta, expected = case
         source.put(APP.encode() + b'#' * (scan_repo.MAX_FILE_BYTES + delta - len(APP)))
         assert source.scan()[0] == expected, f'{delta:+d} bytes'
+    boundaries('source file size limit', [(-1, 1), (0, 1), (1, 2)], check)
 
 
 def test_source_text_that_differs_only_in_whitespace_is_the_same_finding_and_anything_else_is_not(fuzz, source):
@@ -1607,12 +1710,24 @@ def test_a_case_that_hangs_or_crashes_fails_the_test_with_its_seed():
 
 # ------------------------------------------------------------------ the inventory
 
-# The search rule: a function (a module's, or a method) outside tests/ and deploy/ that makes any of these calls reads
-# bytes that came from outside this process: git's output, the scanner's, a report, a stored value, a source file.
-READING_CALLS = {'subprocess.run', 'subprocess.Popen', 'subprocess.check_output', 'json.loads', 'json.load', 'sqlite3.connect',
-                 'os.open', 'os.read', 'open', 'git', 'os.walk', 'os.scandir', 'os.listdir'}
-READING_METHODS = {'execute', 'executemany', 'executescript', 'read_bytes', 'read_text', 'read', 'readline', 'iterdir',
-                   'rglob', 'glob'}
+# The search rule. A function (a module's, a method's, a nested class's method's, or the module's own top-level code,
+# named `<module>`) outside tests/ and deploy/ reads bytes that came from outside this process when its code calls or
+# refers to a reading name, by whatever route it was reached: dotted (`io.open`, `Path.read_text`, `os.read`), through
+# an import alias (`from io import open as o`, `import os as system`), through an assignment (`reader = path.read_bytes`),
+# or by `getattr(obj, 'read')` with a constant name; or names `sys.stdin`. Reading a stream, by iteration, `with` or
+# `list(stream)`, needs a stream, and a stream only comes from such a call in the same function, or is read where it was
+# opened (found there). READING_NAMES maps each name to the module roots it counts for (None: any object, as a method).
+READING_NAMES = {name: None for name in (
+    'open', 'fdopen', 'urlopen', 'urlretrieve', 'Popen', 'communicate', 'execute', 'executemany', 'executescript',
+    'cursor', 'read', 'readline', 'readlines', 'readinto', 'read_bytes', 'read_text', 'iterdir', 'rglob', 'glob',
+    'scandir', 'git', 'fromfile', 'recv', 'recvfrom', 'mmap', 'getsource', 'readfp', 'read_file', 'read_string', 'popen')}
+READING_NAMES.update({name: {'subprocess', 'os'} for name in ('run', 'call', 'check_output', 'check_call', 'getoutput',
+                                                              'getstatusoutput', 'system')})
+READING_NAMES.update({name: {'json', 'pickle', 'marshal', 'yaml', 'tomllib', 'plistlib'} for name in ('load', 'loads')})
+READING_NAMES.update({'connect': {'sqlite3', 'socket'}, 'input': {''}, 'walk': {'os'}, 'fwalk': {'os'}, 'listdir': {'os'},
+                      'copyfile': {'shutil'}, 'copyfileobj': {'shutil'}, 'copy': {'shutil'}, 'copy2': {'shutil'},
+                      'unpack_archive': {'shutil'}, 'import_module': {'importlib'}, 'exec_module': None})
+STREAM_NAMES = {'sys.stdin'}
 NOT_THE_INVENTORY = {'tests', 'deploy', 'node_modules', 'build', 'dist', '__pycache__'}
 
 # The functions the generated cases reach, and the driver whose cases reach them. The first seven are the item's own
@@ -1668,36 +1783,86 @@ EXCLUDED_MODULES = {
 }
 
 
-def top_level_functions(tree):
-    """The functions a module defines and the methods of its classes; a function inside another is part of that one."""
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield node
-        elif isinstance(node, ast.ClassDef):
-            yield from (n for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+def functions_of(tree):
+    """The functions a module defines, its classes' methods at any depth, and `<module>`: its own top-level code. A
+    function inside another is part of that one."""
+    def walk(body):
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield node.name, node
+            elif isinstance(node, ast.ClassDef):
+                yield from walk(node.body)
+
+    yield from walk(tree.body)
+    top = ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                                                      ast.Import, ast.ImportFrom))], type_ignores=[])
+    yield '<module>', top
+
+
+def aliases_of(tree):
+    """{local name: the dotted name it stands for} for the imports of a module and its simple assignments of a dotted name
+    (`read = os.read`), so that a call through an alias is seen by its real name."""
+    names = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update({(a.asname or a.name).split('.')[0]: a.name if a.asname else a.name.split('.')[0] for a in node.names})
+        elif isinstance(node, ast.ImportFrom):
+            names.update({a.asname or a.name: f'{node.module or ""}.{a.name}' for a in node.names})
+        elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+            dotted = dotted_name(node.value)
+            names.update({t.id: dotted for t in node.targets if isinstance(t, ast.Name) and dotted})
+    return names
+
+
+def dotted_name(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    parts.append(node.id if isinstance(node, ast.Name) else '?')      # '?': the result of a call or a subscript
+    return '.'.join(reversed(parts)) if len(parts) > 1 or isinstance(node, ast.Name) else ''
+
+
+def reads_input(node, aliases):
+    """Whether the function `node` calls or refers to a reading name (READING_NAMES) or `sys.stdin`."""
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Call) and dotted_name(inner.func) == 'getattr':
+            names = [a.value for a in inner.args[1:2] if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+            names = [f'.{name}' for name in names]       # any object's attribute of that name
+        elif isinstance(inner, (ast.Call, ast.Attribute, ast.Name)):
+            names = [dotted_name(inner.func if isinstance(inner, ast.Call) else inner)]
+        else:
+            continue
+        for name in filter(None, names):
+            first, _, rest = name.partition('.')
+            real = (f'{aliases[first]}.{rest}'.rstrip('.') if first in aliases else name)
+            root, _, last = real.rpartition('.')
+            roots = READING_NAMES.get(last, False)
+            if real in STREAM_NAMES or (roots is None and (root or isinstance(inner, ast.Call))) or \
+                    (roots and root.split('.')[0] in roots) or (roots and not root and '' in roots):
+                return True
+    return False
+
+
+def readers_in(source, relative):
+    """The functions of the module text `source`, named 'folder/file.py:name', that read, by the search rule above."""
+    tree = ast.parse(source)
+    aliases = aliases_of(tree)
+    return {f'{relative}:{name}' for name, node in functions_of(tree) if reads_input(node, aliases)}
+
+
+def inventory_files():
+    for path in sorted(ROOT.rglob('*.py')):
+        relative = path.relative_to(ROOT)
+        if not (NOT_THE_INVENTORY & set(relative.parts) or any(part.startswith('.') for part in relative.parts)):
+            yield path, relative.as_posix()
 
 
 def reading_functions():
     """Every function the search rule finds outside tests/ and deploy/, as 'folder/file.py:name'."""
-    def call_name(node):
-        function, parts = node.func, []
-        while isinstance(function, ast.Attribute):
-            parts.append(function.attr)
-            function = function.value
-        if isinstance(function, ast.Name):
-            parts.append(function.id)
-        return '.'.join(reversed(parts))
-
     found = set()
-    for path in sorted(ROOT.rglob('*.py')):
-        relative = path.relative_to(ROOT)
-        if NOT_THE_INVENTORY & set(relative.parts) or any(part.startswith('.') for part in relative.parts):
-            continue
-        tree = ast.parse(path.read_text())
-        for node in top_level_functions(tree):
-            calls = {call_name(c) for c in ast.walk(node) if isinstance(c, ast.Call)}
-            if calls & READING_CALLS or {c.rsplit('.', 1)[-1] for c in calls if '.' in c} & READING_METHODS:
-                found.add(f'{relative.as_posix()}:{node.name}')
+    for path, relative in inventory_files():
+        found |= readers_in(path.read_text(), relative)
     return found
 
 
@@ -1709,11 +1874,40 @@ def test_inventory_every_function_that_reads_untrusted_input_is_covered_or_exclu
                           f'neither reached by the generated cases nor excluded with a reason in this file: {unlisted}')
     assert all(reason.strip() for reason in [*EXCLUDED.values(), *EXCLUDED_MODULES.values()])
     # an entry that names no function, or a module that is gone, is stale
-    defined = {f'{p.relative_to(ROOT).as_posix()}:{n.name}' for p in ROOT.rglob('*.py')
-               if not any(part.startswith('.') or part in NOT_THE_INVENTORY for part in p.relative_to(ROOT).parts)
-               for n in top_level_functions(ast.parse(p.read_text()))}
+    defined = {f'{relative}:{name}' for path, relative in inventory_files() for name, _ in functions_of(ast.parse(path.read_text()))}
     assert sorted(known - defined) == [], 'listed functions that do not exist'
     assert sorted(m for m in EXCLUDED_MODULES if not (ROOT / m).exists()) == [], 'listed modules that do not exist'
+
+
+PLANTED_READERS = {
+    'io.open consumed by iteration': 'import io\ndef planted(p):\n    with io.open(p) as stream:\n        return list(stream)\n',
+    'a pathlib read through an alias of Path': 'from pathlib import Path as P\ndef planted(p):\n    return P(p).read_bytes()\n',
+    'os.read through an aliased module': 'import os as system\ndef planted(fd):\n    return system.read(fd, 10)\n',
+    'open imported under another name': 'from io import open as opener\ndef planted(p):\n    return opener(p, "rb").readline()\n',
+    'a bound method assigned to a name': 'def planted(path):\n    reader = path.read_text\n    return reader()\n',
+    'getattr with a constant name': 'def planted(stream):\n    return getattr(stream, "readlines")()\n',
+    'a subprocess through from-import': 'from subprocess import check_output as out\ndef planted():\n    return out(["git", "log"])\n',
+    'sqlite3 in a method of a nested class': 'import sqlite3\nclass A:\n    class B:\n        def planted(self, p):\n            return sqlite3.connect(p)\n',
+    'standard input': 'import sys\ndef planted():\n    return [line for line in sys.stdin]\n',
+    'top-level code': 'import json\nDATA = json.load(open("x.json"))\n',
+    'a directory listing': 'from os import scandir\ndef planted(p):\n    return [e.name for e in scandir(p)]\n',
+}
+NOT_READERS = {
+    'arithmetic': 'def not_a_reader(a, b):\n    return a + b\n',
+    'a dict copy and a string join': 'def not_a_reader(d):\n    return ",".join(d.copy())\n',
+    'a call named run on a local object': 'def not_a_reader(job):\n    return job.run()\n',
+}
+
+
+@pytest.mark.parametrize('form', sorted(PLANTED_READERS))
+def test_inventory_rule_finds_a_reader_written_in_each_planted_form(form):
+    found = readers_in(PLANTED_READERS[form], 'planted.py')
+    assert found and all(name.startswith('planted.py:') for name in found), f'the search rule does not see: {form}'
+
+
+@pytest.mark.parametrize('form', sorted(NOT_READERS))
+def test_inventory_rule_does_not_flag_code_that_reads_nothing(form):
+    assert readers_in(NOT_READERS[form], 'planted.py') == set()
 
 
 def test_inventory_every_covered_function_is_reached_by_the_generated_cases(project, tmp_path, scanner, git_scan, stored, source,
@@ -1750,3 +1944,52 @@ def test_every_kind_and_class_ran_at_least_200_generated_cases():
     if not set(labels) <= set(Fuzz.largest):
         pytest.skip('only part of this file ran')
     assert {label: Fuzz.largest[label] for label in labels if Fuzz.largest[label] < 200} == {}
+
+
+def test_every_wrong_type_driver_runs_every_field_with_every_other_type():
+    """After the tests above (the whole file): each field of the valid SARIF report, scanner output and store was replaced by
+    each of the other JSON (SQLite) types, which `every_other_type` and `store_replacements` list, in one run."""
+    wanted = {'sarif wrong-type': len(every_other_type(sarif_document())),
+              'scanner wrong-type': len(every_other_type(scanner_document())),
+              'store wrong-type': len(store_replacements())}
+    if not set(wanted) <= set(Fuzz.largest):
+        pytest.skip('only part of this file ran')
+    assert {label: (Fuzz.largest[label], size) for label, size in wanted.items() if Fuzz.largest[label] < size} == {}
+    for document in (sarif_document(), scanner_document()):
+        fields = [p for p in node_paths(document) if p]
+        assert len(every_other_type(document)) == len(fields) * (len(JSON_KINDS) - 1)
+    assert {(t, c) for t, c, _ in store_replacements()} == set(store_columns())
+    assert {'recorded_schema', 'revoked_at', 'revoked_by', 'revoked_reason'} <= {c for _, c in store_columns()}
+
+
+def test_a_store_case_reads_no_wall_clock_and_one_seed_and_case_give_the_same_store_bytes(stored):
+    """The cases run on the clock `stored` sets (STORE_NOW); nothing in this file or in conftest.py reads the wall clock,
+    so the bytes of a stored case do not change with the date it runs on."""
+    for name in ('test_parser_fuzz.py', 'conftest.py'):
+        tree = ast.parse((Path(__file__).parent / name).read_text())
+        clocks = [dotted_name(c.func) for c in ast.walk(tree) if isinstance(c, ast.Call)
+                  and dotted_name(c.func).rsplit('.', 1)[-1] in ('now', 'utcnow', 'today', 'time', 'time_ns', 'ctime', 'gmtime')]
+        assert clocks == [], f'{name} reads the clock: {clocks}'
+    made = []
+    for _ in range(2):
+        Fuzz(SEED).run('replay store', 12, lambda number, rng: made.append(
+            hashlib.sha256(mutate_store(rng, stored, ('wrong-type', 'lookalike', 'malformed', 'nested')[number % 4],
+                                        number).read_bytes()).hexdigest()))
+    assert made[:12] == made[12:]
+    store_gate_property(Fuzz(SEED), stored, count=20, label='store gate without a clock')
+
+
+def test_a_case_that_runs_past_its_limit_inside_scan_repos_own_time_limit_still_fails_with_its_seed():
+    """scan_repo.time_limit() replaces the alarm the cases use, so the limit is enforced a second way as well."""
+    def slow(number, rng):
+        with scan_repo.time_limit(60):
+            time.sleep(1.3)
+    with pytest.raises(AssertionError, match=r'seed=7 case=0 \[slow\]: hang: no result within 1 seconds'):
+        Fuzz(7, seconds=1).run('slow', 2, slow)
+
+    def spin(number, rng):
+        with scan_repo.time_limit(60):
+            while True:
+                pass
+    with pytest.raises(AssertionError, match=r'seed=7 case=0 \[spin\]: hang: no result within 1 seconds'):
+        Fuzz(7, seconds=1).run('spin', 2, spin)
