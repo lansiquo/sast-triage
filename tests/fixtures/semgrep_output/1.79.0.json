@@ -1,0 +1,55 @@
+{
+ "errors": [],
+ "interfile_languages_used": [],
+ "paths": {
+  "scanned": [
+   "server.js"
+  ]
+ },
+ "results": [
+  {
+   "check_id": "js-dangerous-eval",
+   "end": {
+    "col": 35,
+    "line": 2,
+    "offset": 112
+   },
+   "extra": {
+    "engine_kind": "OSS",
+    "fingerprint": "ca1ea4373e408b8453897f0f68ba9e18257b9db52eb88fd05d23183b1224dc0c6bc2b200a3e4437560f46bbf81cd61b968dcd101fcaef8ead4bea96ca2218268_0",
+    "is_ignored": false,
+    "lines": "const total = eval(req.body.total);",
+    "message": "eval() runs code built at runtime (possible code injection)",
+    "metadata": {
+     "cwe": "CWE-95",
+     "owasp": "A03:2021"
+    },
+    "metavars": {
+     "$CODE": {
+      "abstract_content": "req.body.total",
+      "end": {
+       "col": 34,
+       "line": 2,
+       "offset": 111
+      },
+      "start": {
+       "col": 20,
+       "line": 2,
+       "offset": 97
+      }
+     }
+    },
+    "severity": "ERROR",
+    "validation_state": "NO_VALIDATOR"
+   },
+   "path": "server.js",
+   "start": {
+    "col": 15,
+    "line": 2,
+    "offset": 92
+   }
+  }
+ ],
+ "skipped_rules": [],
+ "version": "1.79.0"
+}

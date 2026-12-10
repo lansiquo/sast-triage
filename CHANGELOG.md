@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Tests pin what sast-triage reads from Semgrep's JSON, recorded from Semgrep 1.79.0 and 1.189.0.** `tests/test_scanner_errors.py` feeds one recorded finding from each version through the scan and requires the same finding, refuses a missing or mistyped field and every exit status except 0 and 1, and refuses recorded invalid-configuration output; the samples are in `tests/fixtures/semgrep_output/`. The pinned version is unchanged. (W-sast-triage-76)
+
 ### Security
 - **A scan of a folder below the top of the checkout could have git read a repository committed into the scanned files instead of the checkout's own, so a new P1 could pass the gate and a git setting in those files could run a command; sast-triage's own git commands now read only the checkout's repository and start no fetch or other program, and the git commands Semgrep runs find no repository at all.** (GHSA-8c48-6f7h-j639)
 - **Scanner output that repeated a field could hide a scanner error and pass the gate; it is now refused as a scanner error, with exit status 2.** A repeated field anywhere in the output is refused, since only one of its values would be read.
