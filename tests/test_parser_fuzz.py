@@ -1590,7 +1590,8 @@ def test_a_case_that_hangs_or_crashes_fails_the_test_with_its_seed():
             while True:
                 pass
         if number == 3:         # a regular expression that backtracks without end
-            re.match(r'(a+)+$', 'a' * 60 + 'b')
+            nested_quantifier = re.compile('(' + 'a+' + ')+$')      # built here: the pattern is the point of the case
+            nested_quantifier.match('a' * 60 + 'b')
 
     with pytest.raises(AssertionError, match=r'seed=7 case=2 \[hang\]: hang: no result within 1 seconds'):
         Fuzz(7, seconds=1).run('hang', 5, hang)
