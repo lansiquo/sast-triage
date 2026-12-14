@@ -229,7 +229,10 @@ def run_semgrep(
         # there would go unscanned. Every staged file was chosen; ignore none.
         (stage_root / ".semgrepignore").write_text("")
         env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL") if key in os.environ}
+        # Semgrep runs git in the stage and in its own package folder. GIT_DIR names the null device, which is
+        # never a repository, so git searches no folder for one and every git command Semgrep runs finds none.
         env.update({"HOME": stage, "SEMGREP_SETTINGS_FILE": str(stage_root / "settings.yml"),
+                    "GIT_DIR": os.devnull,
                     "SEMGREP_ENABLE_VERSION_CHECK": "0", "SEMGREP_SEND_METRICS": "off",
                     "PYTHONDONTWRITEBYTECODE": "1", "SSL_CERT_FILE": certifi.where()})
         cmd = [*base_cmd, "."]

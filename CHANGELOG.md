@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Security
+- **A scan of a folder below the top of the checkout could have git read a repository committed into the scanned files instead of the checkout's own, so a new P1 could pass the gate and a git setting in those files could run a command; sast-triage's own git commands now read only the checkout's repository and start no fetch or other program, and the git commands Semgrep runs find no repository at all.** (GHSA-8c48-6f7h-j639)
 - **Scanner output that repeated a field could hide a scanner error and pass the gate; it is now refused as a scanner error, with exit status 2.** A repeated field anywhere in the output is refused, since only one of its values would be read.
 - **A findings-store baseline for a run that cannot be adopted could count new findings as pre-existing and pass the gate; it now decides nothing.** A full scan checks the baseline's run as `--adopt-baseline` does, and otherwise labels findings, and exits, as it would with no baseline.
 - **Importing a SARIF file written by sast-triage could leave out a finding in a file whose name holds a percent sign, and pass the gate where the scan failed; a file whose name holds a `#` or `?` was refused.** The file now percent-encodes every character a URI path does not allow, and `--import-sarif` reads each name back as the same file.

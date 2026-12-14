@@ -3,12 +3,14 @@ import errno
 import inspect
 import json
 import os
+import random
 import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -846,6 +848,420 @@ def test_base_reads_base_versions_relative_to_a_scanned_subfolder(tmp_path, caps
     assert scan_repo.main([str(root / 'svc'), '--base', 'main', '--json']) == 1
     report = json.loads(capsys.readouterr().out)
     assert [(f['path'], f['new_because']) for f in report['findings']] == [('server.js', 'not in the base version')]
+
+
+# git reads only the repository of the checkout a scan is pointed into: the nearest .git at or above DIRECTORY,
+# which sast-triage finds itself, never a repository git would discover in the scanned files or the environment
+# names, and no git setting can start a program (GHSA-8c48-6f7h-j639). The pull request below adds a new P1 in
+# services/api/v1/app.py and commits other files anywhere in the tree.
+
+NEW_P1 = 'import os\nfrom flask import request\nos.system(request.args["c"])'
+SCANNED_FOLDER = 'services/api/v1'
+
+
+def planted_checkout(tmp_path):
+    """A checkout on branch pr; its base, refs/remotes/origin/main, does not have services/api/v1/app.py."""
+    root = project(tmp_path / 'checkout', {f'{SCANNED_FOLDER}/ok.py': 'x = 1'})
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'base')
+    git(root, 'update-ref', 'refs/remotes/origin/main', 'main')
+    git(root, 'switch', '-q', '-c', 'pr')
+    project(root, {f'{SCANNED_FOLDER}/app.py': NEW_P1})
+    return root
+
+
+def plant_bare(root, folder, config=None):
+    """Copy a bare repository whose HEAD and origin/main are one commit into `folder` (diffing it lists nothing)."""
+    fake = root.parent / f'fake{len(list(root.parent.iterdir()))}'
+    git(root.parent, 'clone', '-q', '--bare', str(root), str(fake))
+    git(fake, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    shutil.copytree(fake, root / folder, dirs_exist_ok=True)
+    if config is not None:
+        (root / folder / 'config').write_text(config)
+    return root / folder
+
+
+def command_settings(marker):
+    """git config that would run `touch marker` through every git setting that can start a program (git-config(1)
+    and gitremote-helpers(7)): a lazy fetch over ssh, ext:: or a remote helper, a hook, a helper, a pager or a filter."""
+    touch = f'touch {shlex.quote(str(marker))}; false'
+    return ('[core]\n\trepositoryformatversion = 1\n\tbare = false\n'
+            f'\tsshCommand = {touch}\n\tfsmonitor = {touch}\n\tpager = {touch}\n\taskPass = {touch}\n'
+            f'\teditor = {touch}\n\tgitProxy = {touch}\n\talternateRefsCommand = {touch}\n'
+            f'\thooksPath = {marker.parent / "hooks"}\n'
+            f'[diff]\n\texternal = {touch}\n[diff "x"]\n\ttextconv = {touch}\n\tcommand = {touch}\n'
+            f'[filter "x"]\n\tclean = {touch}\n\tsmudge = {touch}\n\tprocess = {touch}\n'
+            f'[credential]\n\thelper = !{touch}\n[sequence]\n\teditor = {touch}\n'
+            f'[pager]\n\tls-files = {touch}\n\tremote = {touch}\n\tdescribe = {touch}\n\tdiff = {touch}\n'
+            f'[gpg]\n\tprogram = {touch}\n[gpg "ssh"]\n\tprogram = {touch}\n\tdefaultKeyCommand = {touch}\n'
+            f'[gpg "x509"]\n\tprogram = {touch}\n[log]\n\tshowSignature = true\n'
+            f'[uploadpack]\n\tpackObjectsHook = {touch}\n[interactive]\n\tdiffFilter = {touch}\n'
+            f'[merge "x"]\n\tdriver = {touch}\n[difftool "x"]\n\tcmd = {touch}\n[mergetool "x"]\n\tcmd = {touch}\n'
+            f'[trailer "x"]\n\tcommand = {touch}\n\tcmd = {touch}\n[web]\n\tbrowser = x\n[browser "x"]\n\tcmd = {touch}\n'
+            f'[submodule "x"]\n\tupdate = !{touch}\n'
+            '[protocol]\n\tallow = always\n[extensions]\n\tpartialClone = origin\n'
+            f'[remote "origin"]\n\turl = ssh://127.0.0.1/none\n\tpromisor = true\n\tuploadpack = {touch}\n'
+            f'\treceivepack = {touch}\n'
+            f'[remote "ext"]\n\turl = ext::sh -c {touch.replace(" ", "% ")}\n\tpromisor = true\n'
+            '[remote "helper"]\n\turl = sast-triage-none::x\n\tpromisor = true\n')
+
+
+# Every hook in githooks(5); a planted core.hooksPath names a folder holding them all.
+HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit',
+         'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge',
+         'pre-push', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update',
+         'reference-transaction', 'push-to-checkout', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate',
+         'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit',
+         'post-index-change')
+
+
+def plant_hooks(marker):
+    (marker.parent / 'hooks').mkdir(exist_ok=True)
+    for hook in HOOKS:
+        (marker.parent / 'hooks' / hook).write_text(f'#!/bin/sh\ntouch {shlex.quote(str(marker))}\n')
+        (marker.parent / 'hooks' / hook).chmod(0o755)
+
+
+def missing_base(folder):
+    """Make the base ref in the repository folder (a .git or a planted one) name an object it does not have."""
+    (folder / 'refs/remotes/origin').mkdir(parents=True, exist_ok=True)
+    (folder / 'refs/remotes/origin/main').write_text('1' * 40 + '\n')
+
+
+def at_folder(root, marker):
+    plant_bare(root, SCANNED_FOLDER)
+
+
+def above_folder(root, marker):
+    plant_bare(root, 'services/api')
+
+
+def two_above_folder(root, marker):
+    plant_bare(root, 'services')
+
+
+def below_folder(root, marker):
+    plant_bare(root, f'{SCANNED_FOLDER}/lib')
+
+
+def planted_command_settings(root, marker):
+    missing_base(plant_bare(root, SCANNED_FOLDER, command_settings(marker)))
+
+
+def planted_work_tree(root, marker):   # an empty work tree and no index: git would list no file
+    (root.parent / 'empty').mkdir()
+    plant_bare(root, SCANNED_FOLDER, f'[core]\n\tbare = false\n\tworktree = {root.parent / "empty"}\n')
+
+
+def planted_git_file_below(root, marker):   # untracked: git never checks out a path named .git
+    fake = plant_bare(root, 'vendor/fake')
+    (root / SCANNED_FOLDER / 'lib').mkdir()
+    (root / SCANNED_FOLDER / 'lib/.git').write_text(f'gitdir: {fake}\n')
+
+
+def linked_folder_to_planted(root, marker):   # DIRECTORY is a committed link to a folder holding a bare layout
+    plant_bare(root, SCANNED_FOLDER)
+    (root / 'services/alias').symlink_to('api/v1')
+
+
+def environment(root, marker):   # variables a workflow might set, naming the planted repository
+    fake = plant_bare(root, SCANNED_FOLDER)
+    return {'GIT_DIR': str(fake), 'GIT_WORK_TREE': str(fake), 'GIT_COMMON_DIR': str(fake),
+            'GIT_OBJECT_DIRECTORY': str(fake / 'objects'), 'GIT_INDEX_FILE': str(root.parent / 'no-index'),
+            'GIT_CEILING_DIRECTORIES': str(root), 'GIT_DISCOVERY_ACROSS_FILESYSTEM': '0'}
+
+
+@pytest.mark.parametrize('layout, scanned', [
+    (at_folder, SCANNED_FOLDER),
+    (above_folder, SCANNED_FOLDER),
+    (two_above_folder, SCANNED_FOLDER),
+    (below_folder, SCANNED_FOLDER),
+    (planted_command_settings, SCANNED_FOLDER),
+    (planted_work_tree, SCANNED_FOLDER),
+    (planted_git_file_below, SCANNED_FOLDER),
+    (linked_folder_to_planted, 'services/alias'),
+    (environment, SCANNED_FOLDER),
+])
+@pytest.mark.parametrize('base', [['--base', 'refs/remotes/origin/main'], []])
+def test_a_scan_reads_only_the_repository_of_the_checkout_whatever_the_scanned_files_hold(
+        tmp_path, monkeypatch, capsys, layout, scanned, base):
+    root = planted_checkout(tmp_path)
+    marker = tmp_path / 'MARKER'
+    variables = layout(root, marker) or {}
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'pr')
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    status = scan_repo.main([str(root / scanned), *base, '--json'])
+    assert not marker.exists()
+    assert status == 1
+    report = json.loads(capsys.readouterr().out)
+    assert ('app.py', 3, 'py-os-system', 'P1', True) in {
+        (f['path'], f['start_line'], f['rule_id'], f['priority'], f['new']) for f in report['findings']}
+
+
+@pytest.mark.parametrize('variables', [{}, {'GIT_ALLOW_PROTOCOL': 'ssh:ext:sast-triage-none', 'GIT_NO_LAZY_FETCH': '0'}])
+def test_git_config_of_the_checkout_itself_starts_no_fetch_or_program(tmp_path, monkeypatch, capsys, variables):
+    root = planted_checkout(tmp_path)
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'pr')
+    marker = tmp_path / 'MARKER'
+    plant_hooks(marker)
+    with open(root / '.git/config', 'a') as config:
+        config.write(command_settings(marker).replace('\tbare = false\n', ''))
+    missing_base(root / '.git')
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    assert scan_repo.main([str(root / SCANNED_FOLDER), '--base', 'refs/remotes/origin/main']) == 2
+    assert 'is not a commit in this checkout' in capsys.readouterr().err
+    assert scan_repo.main([str(root / SCANNED_FOLDER), '--json']) == 1   # a full scan still lists the files
+    assert not marker.exists()
+
+
+# TMPDIR forms for Semgrep's stage: GIT_CEILING_DIRECTORIES, a ':'-separated list, could not name a folder whose
+# path holds ':', so git looked above the stage.
+STAGE_FOLDERS = ['scratch', 'scr:atch', 'a:b:c', ':', 'x:', ':x', 'scr;atch', 'new\nline', 'quo\'te"s', 'sp ace',
+                 '-lead', 'back\\slash', 'a:/b:', os.fsdecode(b'non-utf8-\xff:'), 'long:' + 'y' * 200 + ':']
+
+
+def planted_stage_folder(tmp_path, folder):
+    """A checkout with a committed repository layout at `folder` that sets every command-running git setting."""
+    root = planted_checkout(tmp_path)
+    marker = tmp_path / 'MARKER'
+    (root / folder).parent.mkdir(parents=True, exist_ok=True)
+    plant_bare(root, folder, command_settings(marker) + '[core]\n\tworktree = .\n')
+    plant_hooks(marker)
+    shutil.copyfile(root / '.git/index', root / folder / 'index')
+    return root, marker
+
+
+@pytest.mark.parametrize('folder', STAGE_FOLDERS)
+def test_semgreps_own_git_commands_never_read_a_repository_above_its_stage(tmp_path, monkeypatch, folder):
+    """A workflow's TMPDIR in the checkout puts Semgrep's stage, where it runs git ls-files, below committed files."""
+    root, marker = planted_stage_folder(tmp_path, folder)
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'pr')
+    monkeypatch.setenv('TMPDIR', str(root / folder))
+    monkeypatch.setattr(tempfile, 'tempdir', None)   # read TMPDIR again
+    status = scan_repo.main([str(root / SCANNED_FOLDER), '--base', 'refs/remotes/origin/main'])
+    assert not marker.exists(), 'marker written'
+    assert status == 1
+
+
+def stage_through_link(root):
+    (root / 'li:nk').symlink_to('scr:atch')
+    return str(root / 'li:nk')
+
+
+def stage_with_git_file(root):   # an untracked .git file in TMPDIR naming the layout
+    (root / 'g:it').mkdir()
+    (root / 'g:it/.git').write_text(f'gitdir: {root / "scr:atch"}\n')
+    return str(root / 'g:it')
+
+
+def stage_two_below(root):
+    (root / 'scr:atch/sub/sub').mkdir(parents=True)
+    return str(root / 'scr:atch/sub/sub')
+
+
+def stage_deep(root):
+    deep = root.joinpath('scr:atch', *[f'{n}:' + 'y' * 200 for n in range(14)])
+    deep.mkdir(parents=True)
+    return str(deep)
+
+
+@pytest.mark.parametrize('variant', [
+    ('link', stage_through_link, {}, True),
+    ('git file', stage_with_git_file, {}, True),
+    ('relative', lambda root: 'scr:atch', {}, True),
+    ('dot dot', lambda root: str(root / 'scr:atch/../scr:atch'), {}, True),
+    ('doubled slashes', lambda root: f'{root}//scr:atch//', {}, True),
+    ('two below', stage_two_below, {}, True),
+    ('deep', stage_deep, {}, True),
+    ('full scan', lambda root: str(root / 'scr:atch'), {}, False),
+    ('inherited variables', lambda root: str(root / 'scr:atch'),
+     {'GIT_DIR': 'scr:atch', 'GIT_WORK_TREE': 'scr:atch', 'GIT_CEILING_DIRECTORIES': '',
+      'GIT_DISCOVERY_ACROSS_FILESYSTEM': '1'}, True),
+], ids=lambda variant: variant[0])
+def test_semgreps_own_git_finds_no_repository_whatever_names_its_stage(tmp_path, monkeypatch, variant):
+    name, temporary, variables, with_base = variant
+    root, marker = planted_stage_folder(tmp_path, 'scr:atch')
+    folder = temporary(root)
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'pr')
+    monkeypatch.chdir(root)
+    for key, value in {'TMPDIR': folder, **variables}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(tempfile, 'tempdir', None)
+    base = ['--base', 'refs/remotes/origin/main'] if with_base else []
+    status = scan_repo.main([str(root / SCANNED_FOLDER), *base])
+    assert not marker.exists(), 'marker written'
+    assert status == 1
+
+
+# Pieces of a generated path component: separators of git's path lists, shell and config syntax, whitespace,
+# dashes, dots, an @{ that git reads in revisions, and non-UTF-8 bytes (as Python's file system encoding gives them).
+HOSTILE_PIECES = (':', '::', ';', ' ', '\t', '\n', '\r', '"', "'", '\\', '$', '`', '*', '?', '[', ']', '{', '}', '=',
+                  '#', '%', '~', '!', '&', '|', '<', '>', '(', ')', ',', '-', '--', '.', '..', '@{', 'ü', '‮',
+                  os.fsdecode(b'\xff'), os.fsdecode(b'\x80\xc3'), 'x')
+
+# The git commands Semgrep 1.79.0 runs for a scan (target_manager.py, git.py, app/session.py), in its stage and in
+# its package folder, and a few more that would read a repository's objects, config or remotes.
+SEMGREPS_GIT = (('ls-files',), ('ls-files', '--others', '--exclude-standard'), ('ls-files', '--deleted'),
+                ('ls-remote', '--get-url'), ('remote', 'get-url', 'origin'),
+                ('describe', '--match=nah_dont_actually_match', '--always', '--dirty'),
+                ('rev-parse', '--show-toplevel'), ('status', '--porcelain'), ('log', '-1'), ('fetch', 'origin'))
+
+
+def hostile_path(rng, base):
+    """1 to 3 components of 1 to 8 random pieces; one case in ten repeats a component to about 200 bytes."""
+    path = base
+    for _ in range(rng.randint(1, 3)):
+        name = ''.join(rng.choice(HOSTILE_PIECES) for _ in range(rng.randint(1, 8)))
+        if rng.random() < 0.1:
+            name *= 200 // len(os.fsencode(name)) + 1
+        while len(os.fsencode(name)) > 200:
+            name = name[:-1]
+        path /= name if name.strip('.') else name + 'x'   # never . or ..
+    return path
+
+
+def test_no_path_form_lets_git_read_a_repository_the_scan_did_not_choose(tmp_path, monkeypatch, capsys):
+    """Generated TMPDIR and checkout paths, under repository layouts that set every command-running git setting:
+    no git command, the tool's own or Semgrep's, writes the marker, and the gate result is never weaker than the
+    control's (exit 1 with the new P1). Semgrep's git commands run for real in every case; Semgrep itself runs for
+    real in the first case and one in 50, and its output for the same staged files is reused in the others."""
+    seed = int(os.environ.get('SAST_TRIAGE_SEED', '20261209'))
+    with capsys.disabled():
+        print(f'seed={seed}')
+    rng = random.Random(seed)
+    marker = tmp_path / 'MARKER'
+    plant_hooks(marker)
+    template = planted_checkout(tmp_path / 'template')
+    git(template, 'add', '.')
+    git(template, 'commit', '-q', '-m', 'pr')
+    with open(template / '.git/config', 'a') as config:   # the checkout's own config, as the existing test plants it
+        config.write(command_settings(marker).replace('\tbare = false\n', ''))
+    layout = plant_bare(template, 'layout', command_settings(marker) + '[core]\n\tworktree = .\n')
+    shutil.copyfile(template / '.git/index', layout / 'index')
+    shutil.move(layout, tmp_path / 'layout')
+
+    real, outputs, runs, results = runner._bounded_container_run, {}, [], []
+
+    def semgrep(cmd, cwd, env, timeout):
+        for args in SEMGREPS_GIT:
+            for folder in (cwd, Path(cwd).parent):   # its stage, and a package folder inside the planted layout
+                found = subprocess.run(['git', *args], cwd=folder, env=env, capture_output=True, timeout=60)
+                assert found.returncode != 0 and not found.stdout, (args, found)   # git found no repository
+        staged = tuple(sorted(str(p.relative_to(cwd)) for p in Path(cwd).rglob('*')))
+        if staged not in outputs or len(runs) % 50 == 0:
+            outputs[staged] = real(cmd, cwd, env, timeout)
+        runs.append(cwd)
+        return outputs[staged]
+
+    monkeypatch.setattr(runner, '_bounded_container_run', semgrep)
+    for case in range(800):
+        root = hostile_path(rng, tmp_path / f'c{case}') / 'checkout'
+        shutil.copytree(template, root, symlinks=True)
+        inside = rng.random() < 0.7
+        temporary = hostile_path(rng, root if inside else root.parent)
+        shutil.copytree(tmp_path / 'layout', temporary, symlinks=True)
+        monkeypatch.setenv('TMPDIR', str(temporary))
+        monkeypatch.setattr(tempfile, 'tempdir', None)
+        scanned = root / SCANNED_FOLDER
+        if rng.random() < 0.3:   # a relative DIRECTORY
+            monkeypatch.chdir(root)
+            scanned = Path(SCANNED_FOLDER)
+        base = ['--base', 'refs/remotes/origin/main'] if rng.random() < 0.5 else []
+        status = scan_repo.main([str(scanned), *base, '--json'])
+        out, err = capsys.readouterr()
+        assert not marker.exists(), (case, str(root), str(temporary))
+        if status == 1:
+            assert ('app.py', 'P1', True) in {
+                (Path(f['path']).name, f['priority'], f['new']) for f in json.loads(out)['findings']}, case
+        else:   # a rule file path that TMPDIR makes unusable stops the scan: stricter than the control, never weaker
+            assert status == 2 and 'no result issued' in err, (case, status, err)
+        results.append(status)
+        monkeypatch.chdir(tmp_path)
+        shutil.rmtree(tmp_path / f'c{case}')
+    with capsys.disabled():
+        print(f'cases={len(results)} exit1={results.count(1)} exit2={results.count(2)} semgrep_runs={len(runs)}')
+    assert len(runs) >= 500   # cases whose stage Semgrep's git commands ran in
+
+
+def test_a_pull_request_cannot_commit_a_git_file_that_would_name_another_repository(tmp_path):
+    root = planted_checkout(tmp_path)
+    empty_blob = 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'
+    for path in (f'{SCANNED_FOLDER}/.git', f'{SCANNED_FOLDER}/.GIT', 'services/.git/HEAD'):
+        with pytest.raises(subprocess.CalledProcessError):
+            git(root, 'update-index', '--add', '--cacheinfo', f'100644,{empty_blob},{path}')
+
+
+def checkout_in_a_worktree(tmp_path):
+    root = planted_checkout(tmp_path)
+    plant_bare(root, SCANNED_FOLDER)
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'pr')
+    git(root, 'worktree', 'add', '-q', '-b', 'pr2', str(tmp_path / 'worktree'))
+    git(tmp_path / 'worktree', 'update-ref', 'refs/remotes/origin/main', 'main')
+    return tmp_path / 'worktree'
+
+
+def checkout_in_a_submodule(tmp_path):
+    upstream = planted_checkout(tmp_path / 'upstream')
+    plant_bare(upstream, SCANNED_FOLDER)
+    git(upstream, 'add', '.')
+    git(upstream, 'commit', '-q', '-m', 'pr')
+    superproject = project(tmp_path / 'super', {'README.md': 'super'})
+    git(superproject, 'init', '-q', '-b', 'main')
+    git(superproject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(upstream), 'module')
+    git(superproject, 'commit', '-q', '-am', 'module')
+    return superproject / 'module'   # on pr; its origin/main is the base
+
+
+@pytest.mark.parametrize('checkout', [checkout_in_a_worktree, checkout_in_a_submodule])
+@pytest.mark.parametrize('folder', ['', SCANNED_FOLDER])
+def test_base_and_full_scans_of_a_worktree_or_submodule_read_its_own_repository(tmp_path, capsys, checkout, folder):
+    scanned = checkout(tmp_path) / folder
+    prefix = '' if folder else f'{SCANNED_FOLDER}/'
+    assert scan_repo.main([str(scanned), '--base', 'refs/remotes/origin/main', '--json']) == 1
+    assert json.loads(capsys.readouterr().out)['files'] == [f'{prefix}app.py']
+    assert scan_repo.main([str(scanned), '--json']) == 1
+    assert {f'{prefix}app.py', f'{prefix}ok.py'} <= set(json.loads(capsys.readouterr().out)['files'])
+
+
+def test_every_git_command_reads_only_the_checkouts_repository_and_allows_no_transport(tmp_path, monkeypatch, capsys):
+    root = repository(tmp_path / 'checkout').resolve()
+    log, wrapper = tmp_path / 'git.log', tmp_path / 'bin' / 'git'
+    wrapper.parent.mkdir()
+    wrapper.write_text('#!/bin/sh\nprintf "%s|%s|%s|%s|%s\\n" "$*" "${GIT_ALLOW_PROTOCOL-unset}" '
+                       '"${GIT_NO_LAZY_FETCH-unset}" "${GIT_DIR-unset}" "$PWD" '
+                       f'>> {shlex.quote(str(log))}\n'
+                       f'exec {shlex.quote(shutil.which("git"))} "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{wrapper.parent}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.setenv('GIT_DIR', str(tmp_path))
+    assert scan_repo.main([str(root / 'src'), '--base', 'main', '--json']) == 1   # reads base versions too
+    assert scan_repo.main([str(root / 'src'), '--json']) == 1
+    capsys.readouterr()
+    calls = [call.split('|') for call in log.read_text().splitlines()]
+    named = f'--literal-pathspecs --git-dir={root}/.git --work-tree={root} -C {root}/src '
+    ours = [call for call in calls if call[0].startswith(named)]
+    assert all(call[1:4] == ['', '1', 'unset'] for call in ours)
+    assert {next(a for a in call[0].split() if a in ('rev-parse', 'merge-base', 'diff', 'show', 'ls-files'))
+            for call in ours} == {'rev-parse', 'merge-base', 'diff', 'show', 'ls-files'}
+    # Every other git command is Semgrep's, outside the checkout: in its own package, or in its stage of copied
+    # source files. GIT_DIR names the null device, so git looks for no repository.
+    scanner = [call for call in calls if call not in ours]
+    assert scanner and not any(Path(call[4]).is_relative_to(root) or call[3] != os.devnull for call in scanner)
+    assert any(Path(call[4]).name.startswith('prsec_scan_') for call in scanner), scanner
+
+
+def test_base_outside_a_git_work_tree_stops_without_running_git(tmp_path, capsys):
+    root = project(tmp_path, {'app.py': NEW_P1})
+    assert scan_repo.main([str(root), '--base', 'main']) == 2
+    assert f'not a git repository: no .git in {root} or a folder above it' in capsys.readouterr().err
 
 
 def test_base_counts_every_finding_as_new_when_the_base_versions_cannot_be_scanned(tmp_path, monkeypatch, capsys):
