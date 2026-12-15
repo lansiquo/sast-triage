@@ -5,7 +5,7 @@ Owner: Robin. Adopted 2026-11-11.
 Owner-approved order of work for sast-triage. Items are built one at a time, lowest step first.
 Status changes only through merged pull requests.
 
-sast-triage is a diff-aware SAST gate for Python, JavaScript and TypeScript (CLI, GitHub Action, GitHub App; v2.6.5). This roadmap takes it to a multi-tool, multi-tenant platform: five quick wins (Step 1), then Robin's Phases 0–6 (Steps 2–8). Steps 9 and 10 add research-backed work: findings a developer can act on, then two later experiments. Each item is one week-sized PR.
+sast-triage is a diff-aware SAST gate for Python, JavaScript and TypeScript (CLI, GitHub Action, GitHub App; v2.7.0). This roadmap takes it to a multi-tool, multi-tenant platform: five quick wins (Step 1), then Robin's Phases 0–6 (Steps 2–8). Steps 9 and 10 add research-backed work: findings a developer can act on, then two later experiments. Each item is one week-sized PR.
 
 Merging approves order and acceptance, never a `Needs owner` decision or any dependency, deployment, workflow, hosting, release or trust-boundary change. "Done when" gates need real evidence, and the next step waits for them. Steps 2–10 have one row per item; full Why, Out of scope and Touches arrive by roadmap PR before a step becomes current.
 
@@ -13,7 +13,7 @@ Merging approves order and acceptance, never a `Needs owner` decision or any dep
 
 - One engine, three surfaces; findings are new or pre-existing against the base, ranked P1–P3; only a new P1 fails the gate.
 - Fail closed everywhere; 41 service-owned rules (8 taint-mode); 204 tests on Python 3.11–3.14.
-- SARIF import (Step 3, `--import-sarif`) is on the default branch only: release v2.6.5 does not contain `analyzers/sarif_import.py`, and CHANGELOG.md lists the import under "Unreleased".
+- SARIF import (Step 3, `--import-sarif`) is included in the v2.7.0 release candidate; v2.6.5 does not contain `analyzers/sarif_import.py`. Release availability awaits publication.
 
 | Dimension | Today | Enterprise bar |
 |---|---|---|

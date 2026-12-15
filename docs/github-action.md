@@ -30,7 +30,7 @@ The checkout needs `fetch-depth: 0`, so the base branch's history is there to di
 
 ## Pin a version
 
-Pin a release tag such as `@v2.6.5`, or a full commit SHA for the strictest supply-chain safety. Either
+Pin a release tag such as `@v2.7.0`, or a full commit SHA for the strictest supply-chain safety. Either
 way, the step installs the packages that version's `requirements-cli.lock` pins.
 
 A pull request that can edit the workflow can edit this step too. The
