@@ -1365,7 +1365,7 @@ def store_states_decision(path, now):
                 "SELECT 1 FROM accepted_risks a JOIN findings f ON f.id = a.finding_id WHERE typeof(a.expires_at) = 'text' "
                 'AND a.expires_at > ? AND a.revoked_at IS NULL AND a.revoked_by IS NULL AND a.revoked_reason IS NULL '
                 'AND a.scope = f.scope', (finding_store.stamp(now),)).fetchone() is not None
-    except sqlite3.Error:
+    except (sqlite3.Error, UnicodeDecodeError):         # a store that can't be read states no decision
         return False
 
 
