@@ -1844,15 +1844,23 @@ def test_a_case_that_hangs_or_crashes_fails_the_test_with_its_seed():
 #   'reads no untrusted input: <reason>'   the reason is one line; a function the search rule below flags as a reader may
 #                                          not be marked so, except those in NOT_INPUT_THOUGH_THEY_READ
 #   'deferred to F-5.7 (...): <reason>'    reads a webhook body, a GitHub answer or a stored queue value: the GitHub App's
-#                                          inputs, which F-5.7 owns (F-5.6 Out of scope). Nothing is claimed about it here.
+#                                          inputs, which F-5.7 owns (F-5.6 Out of scope); allowed only in the modules F57_MODULES
+#   'not fuzzed, no planned item yet: <r>' reads something no roadmap item fuzzes
+#   A deferred or not-planned entry is NOT fuzzed yet and never counts as safe: the reader guard below applies only to
+#   'reads no untrusted input'. F-5.7 starts from the list the inventory test prints of both kinds.
 # A function missing from the table, or an entry whose function is gone, fails the inventory test with its name.
-F57 = 'deferred to F-5.7 (the GitHub App, not fuzzed here): '
+F57 = 'deferred to F-5.7 (the GitHub App, NOT fuzzed yet): '
+NOT_PLANNED = 'not fuzzed, no planned item yet: '
+# The only modules (and one function) a deferral may name: the ones F-5.7 covers, as ROADMAP.md words it.
+F57_MODULES = {'app.py', 'job_store.py', 'queue_maintenance.py', 'job_payload.py', 'worker.py', 'manage_jobs.py'}
+F57_FUNCTIONS = {'analyzers/triage.py:changed_lines'}
 INVENTORY = {
     'analyzers/finding_store.py': {
         'utc_now': 'reads no untrusted input: returns the clock, which nothing outside the process sets',
         'stamp': 'fuzzed by test_store_generated_cases',
         'parsed': 'fuzzed by test_store_generated_cases',
         'identify': 'fuzzed by test_store_generated_cases',
+        'identify.<locals>.<lambda line 166>': 'reads no untrusted input: the sort key of identify (fuzzed by test_store_generated_cases): two line numbers of a finding the parser already accepted',
         'latest_values': 'fuzzed by test_store_generated_cases',
         'shielded': 'fuzzed by test_store_fixed_generated_cases',
         'record_run': 'fuzzed by test_store_generated_cases',
@@ -1889,6 +1897,7 @@ INVENTORY = {
         '_rules': 'fuzzed by test_sarif_report_generated_cases',
         '_uri_bases': 'fuzzed by test_sarif_report_generated_cases',
         '_read_result': 'fuzzed by test_sarif_report_generated_cases',
+        '_read_result.<locals>.<lambda line 313>': 'reads no untrusted input: turns a CWE number _joined already took from a parsed report into text; _read_result is fuzzed by test_sarif_generated_cases',
         '_rule': 'fuzzed by test_sarif_report_generated_cases',
         '_location': 'fuzzed by test_sarif_report_generated_cases',
         '_relative_path': 'fuzzed by test_sarif_report_generated_cases',
@@ -1906,14 +1915,15 @@ INVENTORY = {
         '_status_line': 'reads no untrusted input: words one line of the summary from findings the parsers have already refused or accepted; reads nothing from outside the process',
         'is_utf8_name': 'fuzzed by test_scanner_output_generated_cases',
         'ascii_name': 'fuzzed by test_scanner_output_generated_cases',
+        'ascii_name.<locals>.<lambda line 106>': 'reads no untrusted input: writes one matched byte of a name as \\xNN; ascii_name is fuzzed by test_scanner_output_generated_cases and this reads nothing but that byte',
         'SemgrepInvocationError.__str__': 'fuzzed by test_scanner_output_generated_cases',
         'run_semgrep': 'fuzzed by test_scanner_output_generated_cases',
         'to_github_annotations': 'reads no untrusted input: turns triaged findings into annotation dicts; reads nothing from outside the process (the output escaping is tested in tests/test_scan_repo.py)',
         'summarize_findings': 'fuzzed by test_scanner_output_generated_cases',
-        '_confirm_container_cleanup': "deferred to F-5.7 (the GitHub App, not fuzzed here): asks docker about the deployment worker's own container",
+        '_confirm_container_cleanup': "not fuzzed, no planned item yet: asks docker about the deployment worker's own container",
         '_bounded_container_run': 'fuzzed by test_scanner_output_generated_cases',
         '_bounded_container_run.<locals>.drain': 'fuzzed by test_scanner_output_generated_cases',
-        'verify_docker_sandbox': "deferred to F-5.7 (the GitHub App, not fuzzed here): reads docker's answers for the deployment worker (named in F-5.7 Out of scope as the operator's own daemon)",
+        'verify_docker_sandbox': "not fuzzed, no planned item yet: reads docker's answers for the deployment worker (F-5.7 lists it under Not covered as the operator's own daemon, so no roadmap item fuzzes it)",
         'docker_scan_command': 'reads no untrusted input: builds the docker command line from two environment variables the operator sets and refuses any other value',
         '_spaced_interpreter': 'reads no untrusted input: reads the installed scanner launcher, which the person who runs the scan installed (F-5.6, Out of scope)',
         '_launcher_is_usable': 'reads no untrusted input: reads the installed scanner launcher, which the person who runs the scan installed (F-5.6, Out of scope)',
@@ -1939,7 +1949,7 @@ INVENTORY = {
         'ChangedLines.__init__': 'fuzzed by test_git_output_generated_cases',
         'ChangedLines.base_line': 'fuzzed by test_git_output_generated_cases',
         'added_lines': 'fuzzed by test_git_output_generated_cases',
-        'changed_lines': "deferred to F-5.7 (the GitHub App, not fuzzed here): reads one entry of GitHub's changed-files list (named in F-5.7)",
+        'changed_lines': "deferred to F-5.7 (the GitHub App, NOT fuzzed yet): reads one entry of GitHub's changed-files list (named in F-5.7)",
         'is_test_path': 'fuzzed by test_git_output_generated_cases',
         'severity_rank': 'reads no untrusted input: looks a severity string up in a fixed table; the parsers refuse an unknown severity before it gets here (test_scanner_output_gate_bypass_property, test_sarif_gate_bypass_property)',
         'priority': 'fuzzed by test_git_output_generated_cases',
@@ -1948,6 +1958,8 @@ INVENTORY = {
         'sorted_lines': 'fuzzed by test_git_output_generated_cases',
         'touches': 'fuzzed by test_git_output_generated_cases',
         'triage': 'fuzzed by test_git_output_generated_cases',
+        'triage.<locals>.<lambda line 292>': 'reads no untrusted input: the sort key of triage: a priority, a flag, a path and a line of findings already ranked',
+        'triage.<locals>.<lambda line 270>': 'reads no untrusted input: the sort key of triage: a path and three fields of findings the parsers already accepted',
         'label': 'fuzzed by test_git_output_generated_cases',
         'most_severe_per_flaw': 'fuzzed by test_git_output_generated_cases',
         'most_severe_per_flaw.<locals>.key': 'fuzzed by test_git_output_generated_cases',
@@ -1956,8 +1968,8 @@ INVENTORY = {
     'app.py': {
         '_hmac_sig': F57 + 'webhook bodies and GitHub answers',
         '_bearer': F57 + 'webhook bodies and GitHub answers',
-        '_ca_bundle': F57 + 'webhook bodies and GitHub answers',
-        '_read_private_key': F57 + 'webhook bodies and GitHub answers',
+        '_ca_bundle': F57 + 'a start-up environment variable naming a CA bundle (F-5.7 Not covered), not a webhook body',
+        '_read_private_key': F57 + 'the private key file the operator names (F-5.7 Not covered), not a webhook body',
         '_create_app_jwt': F57 + 'webhook bodies and GitHub answers',
         'GitHubRateLimitError.__init__': F57 + 'webhook bodies and GitHub answers',
         '_raise_for_rate_limit': F57 + 'webhook bodies and GitHub answers',
@@ -2041,6 +2053,7 @@ INVENTORY = {
         'nul_fields': 'fuzzed by test_git_output_generated_cases',
         'name_status': 'fuzzed by test_git_output_generated_cases',
         'git_quoted': 'fuzzed by test_git_output_generated_cases',
+        'git_quoted.<locals>.<lambda line 273>': 'reads no untrusted input: quotes one matched character of a name for git; git_quoted is fuzzed by test_git_output_generated_cases and this reads only that character',
         'changes_since': 'fuzzed by test_git_output_generated_cases',
         'stage_base': 'fuzzed by test_git_output_generated_cases',
         'base_findings': 'fuzzed by test_git_output_scanned_base_generated_cases',
@@ -2067,7 +2080,7 @@ INVENTORY = {
         'placed': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
         'discard': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
         'same_file': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
-        'has_other_name': 'reads no untrusted input: lists the folder of an output file the person running the scan named to find another name for the file: an output they chose (options are out of F-5.6)',
+        'has_other_name': 'reads no untrusted input: walks the scanned repository (args.root), not an output file, to list names and compare the device and inode of each (lstat) with the output file named; it reads no file content and uses a name only as a path to lstat; its answer can only refuse the write (True, or an OSError that write_problem turns into a refusal), never lower a rank, skip a finding or pass a scan; the refusals are tested in tests/test_scan_repo.py',
         'has_other_name.<locals>.stop': 'reads no untrusted input: the error callback of that listing',
         'write_problem': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
         'output_clash': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
@@ -2096,11 +2109,14 @@ INVENTORY = {
         'store_changed': 'fuzzed by test_store_generated_cases',
         'stored': 'fuzzed by test_store_generated_cases',
         'decided': 'fuzzed by test_store_generated_cases',
+        'decided.<locals>.<lambda line 1391>': 'reads no untrusted input: the sort key of decided: fields of findings the parsers already accepted',
         'store_action': 'fuzzed by test_store_generated_cases',
         'print_findings': 'fuzzed by test_scanner_output_generated_cases',
         'output_error': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
         'read_back': 'reads no untrusted input: reads the --markdown file the person running the scan named, to put it back after an error: an output they chose, not input to the scan',
         'write_outputs': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'write_outputs.<locals>.<lambda line 1479>': 'reads no untrusted input: builds the Markdown text from findings the parsers already accepted, for a file the person running the scan named',
+        'write_outputs.<locals>.<lambda line 1478>': 'reads no untrusted input: builds the SARIF text from findings the parsers already accepted, for a file the person running the scan named',
         'print_report': 'fuzzed by test_scanner_output_generated_cases',
         'main': 'fuzzed by test_sarif_report_generated_cases',
         'checked_run': 'fuzzed by test_git_output_generated_cases',
@@ -2135,7 +2151,7 @@ READING_NAMES.update({'connect': {'sqlite3', 'socket'}, 'input': {'', 'fileinput
 STREAM_NAMES = {'sys.stdin', 'sys.__stdin__'}
 READING_MODULES = {'linecache', 'fileinput'}          # any name from these modules reads a file
 BARE_READERS = {'open', 'fdopen', 'popen', 'Popen', 'FileIO'}      # a bare reference counts: it is handed on to be called
-NOT_THE_INVENTORY = {'tests', 'deploy', 'node_modules', 'build', 'dist', '__pycache__'}
+NOT_THE_INVENTORY = {'tests', 'deploy'}       # the two top folders the inventory leaves out
 # Flagged by the search rule, and yet reading nothing a scan's input is: the output files the person running the scan named
 # and the installed scanner's launcher (F-5.6 Out of scope).
 NOT_INPUT_THOUGH_THEY_READ = {
@@ -2147,24 +2163,37 @@ FUNCTION_KINDS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def functions_of(tree):
-    """{qualified name: node} for every function of a module: methods at any depth as `Class.method`, a function
-    inside another as `outer.<locals>.inner`, whatever block (`if`, `try`, `with`, `for`) it is written in."""
+    """{qualified name: node} for every function and lambda of a module: methods at any depth as `Class.method`, a function
+    inside another as `outer.<locals>.inner`, whatever block (`if`, `try`, `with`, `for`) it is written in. A lambda is named
+    for the name it is assigned to (`x = lambda ...`, `x = staticmethod(lambda ...)`), else `<lambda line N>`. A second
+    function of the same qualified name is kept as `name#2`, so that a table never hides it."""
+    assigned = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            value = node.value
+            if isinstance(value, ast.Call) and value.args:
+                value = value.args[0]
+            if isinstance(value, ast.Lambda):
+                assigned[id(value)] = node.targets[0].id
     found = {}
 
-    def walk(body, prefix):
-        for node in body:
-            if isinstance(node, FUNCTION_KINDS):
-                found[prefix + node.name] = node
-                walk(node.body, f'{prefix}{node.name}.<locals>.')
-            elif isinstance(node, ast.ClassDef):
-                walk(node.body, f'{prefix}{node.name}.')
-            else:
-                for part in ('body', 'orelse', 'finalbody'):
-                    walk(getattr(node, part, None) or [], prefix)
-                for handler in getattr(node, 'handlers', []) + getattr(node, 'cases', []):
-                    walk(handler.body, prefix)
+    def add(name, node):
+        while name in found:
+            name += '#2'
+        found[name] = node
 
-    walk(tree.body, '')
+    def walk(parent, prefix):
+        for node in ast.iter_child_nodes(parent):
+            if isinstance(node, FUNCTION_KINDS + (ast.Lambda,)):
+                name = getattr(node, 'name', None) or assigned.get(id(node)) or f'<lambda line {node.lineno}>'
+                add(prefix + name, node)
+                walk(node, f'{prefix}{name}.<locals>.')
+            elif isinstance(node, ast.ClassDef):
+                walk(node, prefix + node.name + '.')
+            else:
+                walk(node, prefix)
+
+    walk(tree, '')
     return found
 
 
@@ -2215,10 +2244,12 @@ def reads_input(node, aliases):
 
 
 def inventory_files(root=ROOT):
-    for path in sorted(Path(root).rglob('*.py')):
-        relative = path.relative_to(root)
-        if not (NOT_THE_INVENTORY & set(relative.parts) or any(part.startswith('.') for part in relative.parts)):
-            yield path, relative.as_posix()
+    """Every Python file `git ls-files` lists under `root`, except under the top folders tests/ and deploy/. No other folder is
+    skipped: a dot-folder, build/, dist/ and node_modules/ count when a file in them is tracked."""
+    listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--', '*.py'], capture_output=True, check=True).stdout
+    for name in sorted(os.fsdecode(n) for n in listed.split(b'\0') if n):
+        if name.split('/')[0] not in NOT_THE_INVENTORY and (Path(root) / name).is_file():
+            yield Path(root) / name, name
 
 
 def parsed_functions(root=ROOT):
@@ -2248,34 +2279,49 @@ def inventory_problems(root=ROOT, table=None):
         if claim.startswith('fuzzed by '):
             if not claim[10:].startswith('test_') or claim[10:] not in test_names:
                 problems.append(f'{name}: {claim!r} names no test in this file')
-        elif claim.startswith('reads no untrusted input: ') or claim.startswith(F57):
+        elif claim.startswith(('reads no untrusted input: ', F57, NOT_PLANNED)):
             reason = claim.split(': ', 1)[1]
             if len(reason.strip()) < 10 or '\n' in claim:
                 problems.append(f'{name}: the reason is missing or is not one line')
+            elif claim.startswith(F57) and name.partition(':')[0] not in F57_MODULES and name not in F57_FUNCTIONS:
+                problems.append(f'{name}: deferred to F-5.7, and F-5.7 does not cover this module or function')
             elif functions[name][1] and claim.startswith('reads') and name not in NOT_INPUT_THOUGH_THEY_READ:
                 problems.append(f'{name}: reads (by the search rule) and is marked as reading no untrusted input')
         else:
-            problems.append(f'{name}: the entry is not "fuzzed by <test>", "reads no untrusted input: <reason>" or the F-5.7 deferral')
+            problems.append(f'{name}: the entry is not "fuzzed by <test>", "reads no untrusted input: <reason>" the F-5.7 deferral or "not fuzzed, no planned item yet: <reason>"')
     return problems
 
 
 def copy_source(destination):
-    """A scratch copy of every module the inventory covers, under `destination`; returns it."""
+    """A scratch git repository under `destination` holding a copy of every module the inventory covers; returns it."""
     for path, relative in inventory_files():
         (destination / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, destination / relative)
+    subprocess.run(['git', '-C', str(destination), 'init', '-q'], check=True)
+    subprocess.run(['git', '-C', str(destination), 'add', '-A'], check=True)
     return destination
 
 
-def test_inventory_every_function_outside_tests_and_deploy_is_in_the_table_exactly_once(capsys):
+def plant_file(root, relative, text):
+    """Write a new file into the scratch repository and track it (`git add`)."""
+    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+    (root / relative).write_text(text)
+    subprocess.run(['git', '-C', str(root), 'add', '--', relative], check=True)
+
+
+KINDS = ('fuzzed by', 'reads no untrusted input', 'deferred to F-5.7', 'not fuzzed, no planned item yet')
+
+
+def test_inventory_every_function_and_lambda_outside_tests_and_deploy_is_in_the_table_exactly_once_and_deferred_and_not_planned_entries_are_NOT_fuzzed_yet(capsys):
     assert inventory_problems() == []
     entries = table_entries()
     assert len(entries) == sum(len(names) for names in INVENTORY.values()), 'a function is listed twice'
-    counts = {kind: sum(claim.startswith(kind) for claim in entries.values())
-              for kind in ('fuzzed by', 'reads no untrusted input', 'deferred to F-5.7')}
+    counts = {kind: sum(claim.startswith(kind) for claim in entries.values()) for kind in KINDS}
     assert sum(counts.values()) == len(entries) == len(parsed_functions())
+    not_fuzzed = sorted(n for n, claim in entries.items() if claim.startswith(KINDS[2:]))
     with capsys.disabled():
         print(f'\ninventory: {len(entries)} functions; ' + '; '.join(f'{kind}: {count}' for kind, count in counts.items()))
+        print('NOT fuzzed yet (deferred or not planned), where F-5.7 starts:\n  ' + '\n  '.join(not_fuzzed))
 
 
 def test_inventory_every_function_the_previous_report_named_as_a_reader_is_fuzzed_by_a_test_that_exists():
@@ -2305,6 +2351,8 @@ PLANTS = {                  # a function written into a scratch copy of a module
     'open(...).read()': ('planted', 'def planted(path):\n    return open(path).read()\n'),
     'a function that reads nothing': ('planted', 'def planted(a, b):\n    return a + b\n'),
     'a method of a nested class': ('A.B.planted', 'class A:\n    class B:\n        def planted(self):\n            return 1\n'),
+    'a function inside a while block': ('planted', 'while True:\n    def planted():\n        return 1\n    break\n'),
+    'a function inside a with block': ('planted', 'import contextlib\nwith contextlib.suppress(Exception):\n    def planted():\n        return 1\n'),
     'a function inside a try block': ('planted', 'try:\n    def planted():\n        return 1\nexcept ImportError:\n    pass\n'),
 }
 
@@ -2318,6 +2366,68 @@ def test_inventory_fails_naming_a_function_planted_in_a_scratch_copy_of_a_module
     with open(tmp_path / module, 'a') as handle:
         handle.write('\n\n' + text)
     assert inventory_problems(tmp_path) == [f'{module}:{name}: defined, and not in the table']
+
+
+def test_inventory_fails_naming_a_second_function_of_a_name_the_table_already_lists(tmp_path):
+    copy_source(tmp_path)
+    with open(tmp_path / 'analyzers' / 'triage.py', 'a') as handle:
+        handle.write('\n\ndef severity_rank(severity):\n    return open(severity).read()\n')
+    assert inventory_problems(tmp_path) == ['analyzers/triage.py:severity_rank#2: defined, and not in the table']
+
+
+LAMBDA_PLANTS = {           # (module, source appended, the name the inventory must report)
+    'a module-level lambda reader': ('scan_repo.py', 'reader = lambda p: open(p).read()\n', 'scan_repo.py:reader'),
+    'a class-attribute staticmethod(lambda) reader': (
+        'analyzers/triage.py', 'class Planted:\n    read = staticmethod(lambda p: open(p).readline())\n', 'analyzers/triage.py:Planted.read'),
+    'a lambda handed to a call': ('scan_repo.py', 'list(map(lambda p: open(p).read(), []))\n', 'scan_repo.py:<lambda line {line}>'),
+    'a lambda inside a function': ('app.py', 'def planted_outer(p):\n    return (lambda: open(p).read())()\n',
+                                   None),
+}
+
+
+@pytest.mark.parametrize('plant', sorted(LAMBDA_PLANTS))
+def test_inventory_fails_naming_a_lambda_planted_in_a_scratch_copy_of_a_module(plant, tmp_path):
+    copy_source(tmp_path)
+    module, text, name = LAMBDA_PLANTS[plant]
+    before = (tmp_path / module).read_text()
+    (tmp_path / module).write_text(before + '\n\n' + text)
+    line = before.count('\n') + 3          # the first line of the planted text
+    problems = inventory_problems(tmp_path)
+    assert all(p.endswith(': defined, and not in the table') for p in problems) and problems
+    if name:
+        assert problems[0].startswith(name.format(line=line) if '{line}' in name else name), problems
+    else:
+        assert any('planted_outer.<locals>.<lambda line' in p for p in problems), problems
+
+
+@pytest.mark.parametrize('folder', ['.ci', 'build', 'dist', 'node_modules/pkg', 'scripts', 'tests_extra', 'deploys'])
+def test_inventory_fails_naming_a_reader_in_a_tracked_file_of_any_folder_but_tests_and_deploy(folder, tmp_path):
+    copy_source(tmp_path)
+    plant_file(tmp_path, f'{folder}/qa_reader.py', 'def planted(p):\n    return open(p).read()\n')
+    assert inventory_problems(tmp_path) == [f'{folder}/qa_reader.py:planted: defined, and not in the table']
+
+
+@pytest.mark.parametrize('folder', ['tests', 'deploy'])
+def test_inventory_leaves_out_a_tracked_file_under_tests_and_deploy_only_at_the_top_of_the_repository(folder, tmp_path):
+    copy_source(tmp_path)
+    plant_file(tmp_path, f'{folder}/qa_reader.py', 'def planted(p):\n    return open(p).read()\n')
+    assert inventory_problems(tmp_path) == []
+    plant_file(tmp_path, f'tools/{folder}/qa_reader.py', 'def planted(p):\n    return open(p).read()\n')
+    assert inventory_problems(tmp_path) == [f'tools/{folder}/qa_reader.py:planted: defined, and not in the table']
+
+
+def test_inventory_fails_a_deferral_outside_the_modules_f_5_7_covers_and_never_counts_a_deferral_as_safe(tmp_path):
+    copy_source(tmp_path)
+    with open(tmp_path / 'scan_repo.py', 'a') as handle:
+        handle.write('\n\n' + PLANTS['open(...).read()'][1])
+    table = {**INVENTORY, 'scan_repo.py': {**INVENTORY['scan_repo.py'], 'planted': F57 + 'it is the GitHub App, honestly'}}
+    assert inventory_problems(tmp_path, table) == ['scan_repo.py:planted: deferred to F-5.7, and F-5.7 does not cover this module or function']
+    table['scan_repo.py']['planted'] = NOT_PLANNED + 'a reason nobody has planned'
+    assert inventory_problems(tmp_path, table) == []
+    table['scan_repo.py']['planted'] = 'reads no untrusted input: it only looks like a deferral'
+    assert 'marked as reading no untrusted input' in inventory_problems(tmp_path, table)[0]
+    # a deferral or a not-planned entry is never safe: only 'reads no untrusted input' is allowed to be called that
+    assert not any(c.startswith('reads no untrusted input') for c in table_entries().values() if c.startswith((F57, NOT_PLANNED)))
 
 
 def test_inventory_fails_naming_a_function_deleted_from_a_scratch_copy_of_a_module(tmp_path):
