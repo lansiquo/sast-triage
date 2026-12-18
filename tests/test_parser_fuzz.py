@@ -12,18 +12,18 @@ The generators are the standard library's random.Random, seeded from SEED below 
 """
 import ast
 import contextlib
-import functools
 import hashlib
-import importlib
 import copy
 import io
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -34,7 +34,7 @@ import pytest
 import scan_repo
 from analyzers import finding_store, semgrep_runner as runner, triage
 from analyzers.sarif_import import MAX_BYTES, MAX_DEPTH, MAX_INTEGER_DIGITS, MAX_RULES, MAX_URI_DECODES, MAX_RESULTS, MAX_RUNS, \
-    MAX_STRING, SarifImportError, load_report
+    MAX_STRING, SarifImportError, load_report, load_sarif
 from analyzers.semgrep_runner import SemgrepInvocationError
 from conftest import Fuzz
 
@@ -205,11 +205,16 @@ def import_report(project, tmp_path, data, *more):
 
 
 def read_or_refused(data):
-    """load_report(data), or None when the parser refuses it with its own error."""
+    """load_report(data), or None when the parser refuses it with its own error. load_sarif, which returns its findings
+    only, must agree: the same findings, or the same refusal."""
     try:
-        return load_report(data)
+        outcome = load_report(data)
     except SarifImportError:
+        with pytest.raises(SarifImportError):
+            load_sarif(data)
         return None
+    assert load_sarif(data) == outcome[0]
+    return outcome
 
 
 def check_report(project, tmp_path, data):
@@ -1141,6 +1146,10 @@ def stored(tmp_path, monkeypatch):
     (project / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
     report = tmp_path / 'stored-report.sarif'
     report.write_bytes(sarif_bytes(sarif_document()))
+    nothing = sarif_document()                    # the same report with no result: the finding it had is then fixed
+    nothing['runs'][0]['results'] = []
+    empty_report = tmp_path / 'stored-empty-report.sarif'
+    empty_report.write_bytes(sarif_bytes(nothing))
     pristine = tmp_path / 'pristine.db'
     monkeypatch.setattr(finding_store, 'utc_now', lambda: STORE_NOW)      # every stored time, and so every case, repeats
     until = (STORE_NOW + timedelta(days=30)).strftime('%Y-%m-%d')
@@ -1160,7 +1169,8 @@ def stored(tmp_path, monkeypatch):
         path = tmp_path / 'case.db'
         actions = [scan_args, (project, '--list-findings'), (project, '--list-findings', '--json'),
                    (project, '--adopt-baseline', '1', '--actor', 'bob'),
-                   (project, '--accept-risk', '1', '--until', until, *REASON), (project, '--revoke-risk', '1', *REASON)]
+                   (project, '--accept-risk', '1', '--until', until, *REASON), (project, '--revoke-risk', '1', *REASON),
+                   (project, '--import-sarif', empty_report, '--json')]
 
         def fresh(self):
             for suffix in ('', '-wal', '-shm', '-journal'):
@@ -1195,6 +1205,10 @@ def check_store(store, action=None, rng=None):
         finding_store.open_findings(str(store.path), 'acme/web')
     except finding_store.StoreError:
         pass
+    try:
+        finding_store.decisions(str(store.path), 'acme/web', 'imported reports', True, [])
+    except finding_store.StoreError:
+        pass
     return code
 
 
@@ -1202,20 +1216,27 @@ SQLITE_TYPES = {'null': [None], 'integer': [0, 1, -1, 10 ** 18], 'real': [1.5, 0
                 'blob': [b'blob', b'']}
 
 
-def damage_in_memory(path, table, column, damage, value):
-    """test_finding_store.damage_column() without a disk sync for each of its statements: the store is a scratch copy that
-    no case needs to survive a crash, and no product code runs while it is being damaged."""
-    from test_finding_store import damage_column
-    real = sqlite3.connect
-
-    def quick(*args, **options):
-        db = real(*args, **options)
+def damage_in_memory(path, table, column, value):
+    """Set `column` of every row of `table` to `value`, whatever its SQLite type. The table is rebuilt with no declared
+    column types and no constraints (a column with a declared type converts an integer or a real set into it to text), so
+    the value is stored as given: store_typeof() reads it back. The store is a scratch copy that no case needs to survive
+    a crash, so nothing is synced, and no product code runs while it is being damaged."""
+    with closing(sqlite3.connect(path)) as db:
         db.execute('PRAGMA synchronous = OFF')
         db.execute('PRAGMA journal_mode = MEMORY')
-        return db
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sqlite3, 'connect', quick)
-        damage_column(path, table, column, damage, value)
+        names = ', '.join(f'"{row[1]}"' for row in db.execute(f'PRAGMA table_info({table})'))
+        db.execute(f'CREATE TABLE damaged ({names})')
+        db.execute(f'INSERT INTO damaged SELECT * FROM {table}')
+        db.execute(f'DROP TABLE {table}')
+        db.execute(f'ALTER TABLE damaged RENAME TO {table}')
+        db.execute(f'UPDATE {table} SET "{column}" = ?', (value,))
+        db.commit()
+
+
+def store_typeof(path, table, column):
+    """The SQLite type name of each value of `column` in the store at `path`."""
+    with closing(sqlite3.connect(path)) as db:
+        return {row[0] for row in db.execute(f'SELECT typeof("{column}") FROM {table}')}
 
 
 def store_columns():
@@ -1259,7 +1280,8 @@ def mutate_store(rng, store, kind, number):
         table, column, sqlite_type = store_replacements()[number % len(store_replacements())]
         value = rng.choice(SQLITE_TYPES[sqlite_type])
         path = store.fresh()
-        damage_in_memory(path, table, column, 'null' if value is None else 'set', value)
+        damage_in_memory(path, table, column, value)
+        assert store_typeof(path, table, column) == {sqlite_type}, f'{table}.{column} was not stored as {sqlite_type}'
         return path
     if kind == 'nested':
         depth = rng.choice([1, 10, 100, 1000, 10000, 100000])
@@ -1268,14 +1290,14 @@ def mutate_store(rng, store, kind, number):
         text_columns = [(t, c) for t, fields in finding_store.STORED_COLUMNS.items() for c, k in fields.items()
                         if k.rstrip('?') in ('text', 'empty-text')]
         table, column = text_columns[number % len(text_columns)]
-        damage_in_memory(path, table, column, 'set', text)
+        damage_in_memory(path, table, column, text)
         return path
     path = store.fresh()               # lookalike: a value that differs from a valid one by case, space or invisible text
     with closing(sqlite3.connect(path)) as db:
         values = [row[0] for row in db.execute(f'SELECT {column} FROM {table}')]
     if not values or not isinstance(values[0], str):
         values = ['open', 'fixed', 'P1', 'HIGH', '2026-12-01T00:00:00Z', 'a' * 64, 'x']
-    damage_in_memory(path, table, column, 'set', sprinkle(rng, str(rng.choice(values))))
+    damage_in_memory(path, table, column, sprinkle(rng, str(rng.choice(values))))
     return path
 
 
@@ -1295,6 +1317,22 @@ def drive_store(fuzz, store, count=CASES):
 
 def test_store_generated_cases(fuzz, stored):
     drive_store(fuzz, stored)
+
+
+def test_every_wrong_type_store_replacement_is_stored_as_that_type(stored, capsys):
+    """Each of the replacements of the wrong-type class puts a value of the SQLite type it names in the column: the
+    stored typeof() is read back for every one."""
+    rng = random.Random(SEED)
+    replacements = store_replacements()
+    not_stored = []
+    for table, column, sqlite_type in replacements:
+        path = stored.fresh()
+        damage_in_memory(path, table, column, rng.choice(SQLITE_TYPES[sqlite_type]))
+        if store_typeof(path, table, column) != {sqlite_type}:
+            not_stored.append((table, column, sqlite_type))
+    with capsys.disabled():
+        print(f'\nstore wrong-type replacements: {len(replacements)}; not stored as that type: {len(not_stored)}')
+    assert not_stored == []
 
 
 def test_store_declared_limits_at_just_under_at_and_just_over(stored):
@@ -1553,11 +1591,11 @@ def listing_scan(project, scanner, monkeypatch):
     reporting a new P1 in app.py."""
     scanner.serve(json.dumps(scanner_document()), 1)
 
-    def run(git):
+    def run(git, *options):
         (project / '.git').mkdir(exist_ok=True)
         (project / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
         monkeypatch.setattr(scan_repo.subprocess, 'run', git)
-        return scanner.scan()
+        return scanner.scan(*options)
 
     return run
 
@@ -1598,6 +1636,72 @@ def mutate_listing(rng, kind, git, gate=False):
     return git
 
 
+def drive_scanned_base(fuzz, listing_scan, count=CASES):
+    """A --base scan whose scanner scans the base versions too (base_findings): the finding is on a line the change leaves
+    alone, so its base version is read from the generated `git show` answer and scanned."""
+    def case(number, rng):
+        git = render(mutate_bundle(rng, git_bundle(rng, 'B'), ('malformed', 'wrong-type', 'nested', 'lookalike')[number % 4]))
+        git.answers['cached'] = listing_bytes([['app.py'], ['other.py']])
+        listing_scan(git, '--base', 'origin/main')
+    fuzz.run('git scanned base', count, case)
+
+
+def test_git_output_scanned_base_generated_cases(fuzz, listing_scan):
+    drive_scanned_base(fuzz, listing_scan)
+
+
+def drive_tree_shapes(fuzz, scanner, tmp_path, count=CASES // 4):
+    """Full scans of folders (no git) holding links to a folder, to a file, to themselves, to nothing and to somewhere
+    outside, and a folder that can't be listed: a result, or exit status 2, never a crash."""
+    scanner.serve(json.dumps(scanner_document()), 1)
+
+    def case(number, rng):
+        root = tmp_path / f'tree-{number}'
+        (root / 'sub').mkdir(parents=True)
+        (root / 'app.py').write_text(APP)
+        (root / 'sub' / 'other.py').write_text(APP)
+        (root / 'env').mkdir()
+        (root / 'env' / 'pyvenv.cfg').write_text('home = /usr/bin\n')         # installed packages: a folder a scan leaves out
+        (root / 'env' / 'lib.py').write_text(APP)
+        for index in range(0 if number % 4 == 0 else rng.randrange(1, 5)):       # every fourth tree has no link
+            target = rng.choice(['sub', 'app.py', f'link-{index}', 'missing', '/tmp', '..', 'sub/other.py'])
+            (root / f'link-{index}').symlink_to(target)
+        locked = number % 4 and rng.random() < .3
+        if locked:
+            (root / 'sub').chmod(0)
+        try:
+            cli(root, *(['--json'] if number % 2 else []))       # the console report names the folders a scan left out
+        finally:
+            (root / 'sub').chmod(0o755)
+    fuzz.run('tree shapes', count, case)
+
+
+def test_tree_shapes_generated_cases(fuzz, scanner, tmp_path):
+    drive_tree_shapes(fuzz, scanner, tmp_path)
+
+
+def drive_fixed(fuzz, scanner, listing_scan, tmp_path, count=CASES // 4):
+    """A full scan that finds a result is recorded in a store; the stored row is then changed (a lookalike path, a value of
+    another type) and a full scan that finds nothing runs on it: it marks the finding fixed or refuses the store."""
+    def case(number, rng):
+        store = tmp_path / f'fixed-{number}.db'
+        scanner.serve(json.dumps(scanner_document()), 1)
+        code, _, err = listing_scan(listing_git(), '--store', store, '--repository', 'acme/web')
+        assert code == 1, err
+        column = rng.choice(['path', 'status', 'last_seen_run', 'scope'])
+        value = sprinkle(rng, 'app.py') if column == 'path' and rng.random() < .5 else rng.choice(
+            [v for values in SQLITE_TYPES.values() for v in values])
+        if number % 4:         # every fourth case leaves the stored row as it was: the finding is fixed
+            damage_in_memory(store, 'findings', column, value)
+        scanner.serve(json.dumps({**scanner_document(), 'results': []}), 0)
+        listing_scan(listing_git(), '--store', store, '--repository', 'acme/web')
+    fuzz.run('store fixed', count, case)
+
+
+def test_store_fixed_generated_cases(fuzz, scanner, listing_scan, tmp_path):
+    drive_fixed(fuzz, scanner, listing_scan, tmp_path)
+
+
 def test_git_file_listing_generated_cases(fuzz, listing_scan):
     def make(kind):
         def case(number, rng):
@@ -1632,7 +1736,8 @@ def ignoring_unknown_levels(real):
             document = json.loads(data)
         except ValueError:
             return real(data)
-        for run in document.get('runs') or [] if isinstance(document, dict) else []:
+        runs = document.get('runs') if isinstance(document, dict) else None
+        for run in runs if isinstance(runs, list) else []:      # anything else goes to the real check
             if isinstance(run, dict) and isinstance(run.get('results'), list):
                 run['results'] = [r for r in run['results']
                                   if not (isinstance(r, dict) and 'level' in r and r['level'] not in KNOWN_LEVELS)]
@@ -1650,8 +1755,13 @@ def test_the_scanner_property_fails_against_a_stand_in_that_ignores_a_result_wit
     real = runner._validate_results
     allowed = {'CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'BLOCKER', 'ERROR', 'WARNING', 'WARN', 'INFO'}
 
+    def unknown_severity(result):
+        extra = result.get('extra') if isinstance(result, dict) else {}
+        return isinstance(result, dict) and str((extra if isinstance(extra, dict) else {}).get('severity')).strip().upper() not in allowed
+
     def dropping(results, cmd):
-        results[:] = [r for r in results if str(((r.get('extra') or {}).get('severity'))).strip().upper() in allowed]
+        if isinstance(results, list):      # anything else, and every result that is not an object, goes to the real check
+            results[:] = [r for r in results if not unknown_severity(r)]
         real(results, cmd)
     monkeypatch.setattr(runner, '_validate_results', dropping)
     with pytest.raises(AssertionError, match=r'seed=\d+ case=\d+ \[scanner gate\]: exit status 0 for a mutation'):
@@ -1726,93 +1836,336 @@ def test_a_case_that_hangs_or_crashes_fails_the_test_with_its_seed():
 
 # ------------------------------------------------------------------ the inventory
 
-# The search rule. A function (a module's, a method's, a nested class's method's, or the module's own top-level code,
-# named `<module>`) outside tests/ and deploy/ reads bytes that came from outside this process when its code calls or
-# refers to a reading name, by whatever route it was reached: dotted (`io.open`, `Path.read_text`, `os.read`), through
-# an import alias (`from io import open as o`, `import os as system`), through an assignment (`reader = path.read_bytes`),
-# or by `getattr(obj, 'read')` with a constant name; or names `sys.stdin`. Reading a stream, by iteration, `with` or
-# `list(stream)`, needs a stream, and a stream only comes from such a call in the same function, or is read where it was
-# opened (found there). READING_NAMES maps each name to the module roots it counts for (None: any object, as a method).
+# Every function and method defined outside tests/ and deploy/ (a function inside another too, named
+# `Class.method` or `outer.<locals>.inner`) has one entry in INVENTORY, found by parsing the source, never by
+# matching call names. An entry says one of three things:
+#   'fuzzed by <test>'                     the generated cases of that test (it exists in this file) reach the function;
+#                                          test_inventory_every_fuzzed_function_is_reached_by_the_generated_cases checks it
+#   'reads no untrusted input: <reason>'   the reason is one line; a function the search rule below flags as a reader may
+#                                          not be marked so, except those in NOT_INPUT_THOUGH_THEY_READ
+#   'deferred to F-5.7 (...): <reason>'    reads a webhook body, a GitHub answer or a stored queue value: the GitHub App's
+#                                          inputs, which F-5.7 owns (F-5.6 Out of scope). Nothing is claimed about it here.
+# A function missing from the table, or an entry whose function is gone, fails the inventory test with its name.
+F57 = 'deferred to F-5.7 (the GitHub App, not fuzzed here): '
+INVENTORY = {
+    'analyzers/finding_store.py': {
+        'utc_now': 'reads no untrusted input: returns the clock, which nothing outside the process sets',
+        'stamp': 'fuzzed by test_store_generated_cases',
+        'parsed': 'fuzzed by test_store_generated_cases',
+        'identify': 'fuzzed by test_store_generated_cases',
+        'latest_values': 'fuzzed by test_store_generated_cases',
+        'shielded': 'fuzzed by test_store_fixed_generated_cases',
+        'record_run': 'fuzzed by test_store_generated_cases',
+        '_transaction': 'fuzzed by test_store_generated_cases',
+        '_check': 'fuzzed by test_store_generated_cases',
+        '_migrate': 'fuzzed by test_store_generated_cases',
+        '_stored_value': 'fuzzed by test_store_generated_cases',
+        '_read_store': 'fuzzed by test_store_generated_cases',
+        '_record': 'fuzzed by test_store_generated_cases',
+        '_mark_fixed': 'fuzzed by test_store_fixed_generated_cases',
+        '_event': 'fuzzed by test_store_fixed_generated_cases',
+        '_saw': 'fuzzed by test_store_fixed_generated_cases',
+        'accept_risk': 'fuzzed by test_store_generated_cases',
+        'revoke_risk': 'fuzzed by test_store_generated_cases',
+        'adopt_baseline': 'fuzzed by test_store_generated_cases',
+        '_adoptable': 'fuzzed by test_store_generated_cases',
+        'decisions': 'fuzzed by test_store_generated_cases',
+        '_decide': 'fuzzed by test_store_generated_cases',
+        'open_findings': 'fuzzed by test_store_generated_cases',
+    },
+    'analyzers/sarif_import.py': {
+        'load_sarif': 'fuzzed by test_sarif_report_generated_cases',
+        'load_report': 'fuzzed by test_sarif_report_generated_cases',
+        'same_repository': 'fuzzed by test_sarif_report_generated_cases',
+        '_parse': 'fuzzed by test_sarif_report_generated_cases',
+        '_object': 'fuzzed by test_sarif_report_generated_cases',
+        '_constant': 'fuzzed by test_sarif_report_generated_cases',
+        '_integer': 'fuzzed by test_sarif_report_generated_cases',
+        '_float': 'fuzzed by test_sarif_report_generated_cases',
+        '_check_depth_and_strings': 'fuzzed by test_sarif_report_generated_cases',
+        '_read_run': 'fuzzed by test_sarif_report_generated_cases',
+        '_repositories': 'fuzzed by test_sarif_report_generated_cases',
+        '_check_invocations': 'fuzzed by test_sarif_report_generated_cases',
+        '_rules': 'fuzzed by test_sarif_report_generated_cases',
+        '_uri_bases': 'fuzzed by test_sarif_report_generated_cases',
+        '_read_result': 'fuzzed by test_sarif_report_generated_cases',
+        '_rule': 'fuzzed by test_sarif_report_generated_cases',
+        '_location': 'fuzzed by test_sarif_report_generated_cases',
+        '_relative_path': 'fuzzed by test_sarif_report_generated_cases',
+        '_severity': 'fuzzed by test_sarif_report_generated_cases',
+        '_tags': 'fuzzed by test_sarif_report_generated_cases',
+        '_joined': 'fuzzed by test_sarif_report_generated_cases',
+        '_fingerprint': 'fuzzed by test_sarif_report_generated_cases',
+        '_known': 'fuzzed by test_sarif_report_generated_cases',
+        '_object_at': 'fuzzed by test_sarif_report_generated_cases',
+        '_text': 'fuzzed by test_sarif_report_generated_cases',
+    },
+    'analyzers/semgrep_runner.py': {
+        'add_fingerprints': 'fuzzed by test_source_bytes_generated_cases',
+        '_rows': 'fuzzed by test_source_bytes_generated_cases',
+        '_status_line': 'reads no untrusted input: words one line of the summary from findings the parsers have already refused or accepted; reads nothing from outside the process',
+        'is_utf8_name': 'fuzzed by test_scanner_output_generated_cases',
+        'ascii_name': 'fuzzed by test_scanner_output_generated_cases',
+        'SemgrepInvocationError.__str__': 'fuzzed by test_scanner_output_generated_cases',
+        'run_semgrep': 'fuzzed by test_scanner_output_generated_cases',
+        'to_github_annotations': 'reads no untrusted input: turns triaged findings into annotation dicts; reads nothing from outside the process (the output escaping is tested in tests/test_scan_repo.py)',
+        'summarize_findings': 'fuzzed by test_scanner_output_generated_cases',
+        '_confirm_container_cleanup': "deferred to F-5.7 (the GitHub App, not fuzzed here): asks docker about the deployment worker's own container",
+        '_bounded_container_run': 'fuzzed by test_scanner_output_generated_cases',
+        '_bounded_container_run.<locals>.drain': 'fuzzed by test_scanner_output_generated_cases',
+        'verify_docker_sandbox': "deferred to F-5.7 (the GitHub App, not fuzzed here): reads docker's answers for the deployment worker (named in F-5.7 Out of scope as the operator's own daemon)",
+        'docker_scan_command': 'reads no untrusted input: builds the docker command line from two environment variables the operator sets and refuses any other value',
+        '_spaced_interpreter': 'reads no untrusted input: reads the installed scanner launcher, which the person who runs the scan installed (F-5.6, Out of scope)',
+        '_launcher_is_usable': 'reads no untrusted input: reads the installed scanner launcher, which the person who runs the scan installed (F-5.6, Out of scope)',
+        '_ensure_semgrep_available': 'fuzzed by test_scanner_output_generated_cases',
+        '_local_ruleset': 'fuzzed by test_scanner_output_generated_cases',
+        '_parse_json_or_raise': 'fuzzed by test_scanner_output_generated_cases',
+        '_unique_keys': 'fuzzed by test_scanner_output_generated_cases',
+        '_validate_results': 'fuzzed by test_scanner_output_generated_cases',
+        '_validate_results.<locals>.invalid': 'fuzzed by test_scanner_output_generated_cases',
+        '_normalize_results': 'fuzzed by test_scanner_output_generated_cases',
+        '_rule_rating': 'fuzzed by test_scanner_output_generated_cases',
+        '_rel_to_repo_root': 'fuzzed by test_scanner_output_generated_cases',
+        '_normalize_severity': 'fuzzed by test_scanner_output_generated_cases',
+        '_severity_floor': 'reads no untrusted input: the --severity-floor option, written by the person who runs the scan (F-5.6, Out of scope)',
+        '_unknown_severity_floor': 'fuzzed by test_scanner_output_generated_cases',
+        '_annotation_level': 'reads no untrusted input: maps a triaged finding to a level; reads nothing from outside the process',
+        '_sev_order': 'reads no untrusted input: looks up a severity in a fixed table for the --severity-floor option, written by the person who runs the scan',
+        '_chunk': 'reads no untrusted input: splits a list the caller built into slices; reads nothing from outside the process',
+        '_fmt_semgrep_error': 'fuzzed by test_scanner_output_generated_cases',
+    },
+    'analyzers/triage.py': {
+        'is_source_path': 'fuzzed by test_git_output_generated_cases',
+        'ChangedLines.__init__': 'fuzzed by test_git_output_generated_cases',
+        'ChangedLines.base_line': 'fuzzed by test_git_output_generated_cases',
+        'added_lines': 'fuzzed by test_git_output_generated_cases',
+        'changed_lines': "deferred to F-5.7 (the GitHub App, not fuzzed here): reads one entry of GitHub's changed-files list (named in F-5.7)",
+        'is_test_path': 'fuzzed by test_git_output_generated_cases',
+        'severity_rank': 'reads no untrusted input: looks a severity string up in a fixed table; the parsers refuse an unknown severity before it gets here (test_scanner_output_gate_bypass_property, test_sarif_gate_bypass_property)',
+        'priority': 'fuzzed by test_git_output_generated_cases',
+        'baseline_counts': 'fuzzed by test_git_output_generated_cases',
+        'needs_base': 'fuzzed by test_git_output_generated_cases',
+        'sorted_lines': 'fuzzed by test_git_output_generated_cases',
+        'touches': 'fuzzed by test_git_output_generated_cases',
+        'triage': 'fuzzed by test_git_output_generated_cases',
+        'label': 'fuzzed by test_git_output_generated_cases',
+        'most_severe_per_flaw': 'fuzzed by test_git_output_generated_cases',
+        'most_severe_per_flaw.<locals>.key': 'fuzzed by test_git_output_generated_cases',
+        'gate': 'fuzzed by test_git_output_generated_cases',
+    },
+    'app.py': {
+        '_hmac_sig': F57 + 'webhook bodies and GitHub answers',
+        '_bearer': F57 + 'webhook bodies and GitHub answers',
+        '_ca_bundle': F57 + 'webhook bodies and GitHub answers',
+        '_read_private_key': F57 + 'webhook bodies and GitHub answers',
+        '_create_app_jwt': F57 + 'webhook bodies and GitHub answers',
+        'GitHubRateLimitError.__init__': F57 + 'webhook bodies and GitHub answers',
+        '_raise_for_rate_limit': F57 + 'webhook bodies and GitHub answers',
+        '_gh_request': F57 + 'webhook bodies and GitHub answers',
+        '_post_json': F57 + 'webhook bodies and GitHub answers',
+        '_patch_json': F57 + 'webhook bodies and GitHub answers',
+        '_get_json': F57 + 'webhook bodies and GitHub answers',
+        '_get_installation_token': F57 + 'webhook bodies and GitHub answers',
+        '_create_check_in_progress': F57 + 'webhook bodies and GitHub answers',
+        'create_check_in_progress_with_fallback': F57 + 'webhook bodies and GitHub answers',
+        'complete_check_run': F57 + 'webhook bodies and GitHub answers',
+        'ChangedFiles.__init__': F57 + 'webhook bodies and GitHub answers',
+        'list_changed_files': F57 + 'webhook bodies and GitHub answers',
+        'fetch_files': F57 + 'webhook bodies and GitHub answers',
+        '_file_contents': F57 + 'webhook bodies and GitHub answers',
+        'merge_base_sha': F57 + 'webhook bodies and GitHub answers',
+        'base_version_findings': F57 + 'webhook bodies and GitHub answers',
+        'run_semgrep_pipeline': F57 + 'webhook bodies and GitHub answers',
+        'run_semgrep_pipeline.<locals>._stale': F57 + 'webhook bodies and GitHub answers',
+        'run_semgrep_pipeline.<locals>._safe_complete': F57 + 'webhook bodies and GitHub answers',
+        'run_semgrep_pipeline.<locals>.scan_base': F57 + 'webhook bodies and GitHub answers',
+        '_run_reserved_scan': F57 + 'webhook bodies and GitHub answers',
+        'rerequest_scan_jobs': F57 + 'webhook bodies and GitHub answers',
+        'run_local_rerequest': F57 + 'webhook bodies and GitHub answers',
+        'handle_rerequest': F57 + 'webhook bodies and GitHub answers',
+        'health': F57 + 'webhook bodies and GitHub answers',
+        'ready': F57 + 'webhook bodies and GitHub answers',
+        'webhook': F57 + 'webhook bodies and GitHub answers',
+    },
+    'check_lock.py': {
+        'logical_lines': "reads no untrusted input: reads this project's own lock file (F-5.6, Out of scope)",
+        'problems': "reads no untrusted input: reads this project's own lock file (F-5.6, Out of scope)",
+        'main': "reads no untrusted input: reads this project's own lock file (F-5.6, Out of scope)",
+    },
+    'job_payload.py': {
+        'identifier': F57 + 'job fields taken from a webhook',
+        'sha': F57 + 'job fields taken from a webhook',
+        'branch': F57 + 'job fields taken from a webhook',
+        'pr_job': F57 + 'job fields taken from a webhook',
+    },
+    'job_store.py': {
+        'JobStore.__init__': F57 + 'stored queue values',
+        'JobStore.connect': F57 + 'stored queue values',
+        'JobStore.enqueue': F57 + 'stored queue values',
+        'JobStore.expand': F57 + 'stored queue values',
+        'JobStore.quarantine_legacy': F57 + 'stored queue values',
+        'JobStore.recover': F57 + 'stored queue values',
+        'JobStore.claim': F57 + 'stored queue values',
+        'JobStore.set_check': F57 + 'stored queue values',
+        'JobStore.finish': F57 + 'stored queue values',
+        'JobStore.retry': F57 + 'stored queue values',
+        'JobStore.fail': F57 + 'stored queue values',
+        'JobStore.requeue_failed': F57 + 'stored queue values',
+        'JobStore.status': F57 + 'stored queue values',
+        'JobStore.heartbeat': F57 + 'stored queue values',
+        'JobStore.ready': F57 + 'stored queue values',
+    },
+    'manage_jobs.py': {
+        'main': F57 + 'the operator command for the durable queue',
+    },
+    'queue_maintenance.py': {
+        'readonly': F57 + 'the durable queue file that maintenance inspects',
+        'inspect_connection': F57 + 'the durable queue file that maintenance inspects',
+        'inspect_queue': F57 + 'the durable queue file that maintenance inspects',
+        'snapshot': F57 + 'the durable queue file that maintenance inspects',
+        'snapshot.<locals>.progress': F57 + 'the durable queue file that maintenance inspects',
+        'main': F57 + 'the durable queue file that maintenance inspects',
+    },
+    'scan_repo.py': {
+        'scannable': 'fuzzed by test_git_file_listing_generated_cases',
+        'Unchecked.__init__': 'fuzzed by test_git_file_listing_generated_cases',
+        'checked': 'fuzzed by test_git_file_listing_generated_cases',
+        'is_mode': 'fuzzed by test_git_file_listing_generated_cases',
+        'unreadable_path': 'fuzzed by test_git_file_listing_generated_cases',
+        'is_work_tree_top': 'fuzzed by test_git_output_generated_cases',
+        'work_tree_top': 'fuzzed by test_git_output_generated_cases',
+        'linked_folder': 'fuzzed by test_tree_shapes_generated_cases',
+        'DiffError.__init__': 'fuzzed by test_git_output_generated_cases',
+        'git_refusal': 'fuzzed by test_git_output_generated_cases',
+        'git': 'fuzzed by test_git_output_generated_cases',
+        'nul_fields': 'fuzzed by test_git_output_generated_cases',
+        'name_status': 'fuzzed by test_git_output_generated_cases',
+        'git_quoted': 'fuzzed by test_git_output_generated_cases',
+        'changes_since': 'fuzzed by test_git_output_generated_cases',
+        'stage_base': 'fuzzed by test_git_output_generated_cases',
+        'base_findings': 'fuzzed by test_git_output_scanned_base_generated_cases',
+        'imported_base': 'fuzzed by test_git_output_generated_cases',
+        'environment': 'fuzzed by test_git_file_listing_generated_cases',
+        'printable': 'fuzzed by test_scanner_output_generated_cases',
+        'source_files': 'fuzzed by test_git_file_listing_generated_cases',
+        'source_files.<locals>.unreadable': 'fuzzed by test_tree_shapes_generated_cases',
+        'source_files.<locals>.names': 'fuzzed by test_git_file_listing_generated_cases',
+        'source_files.<locals>.why': 'fuzzed by test_git_file_listing_generated_cases',
+        'skipped_paths': 'fuzzed by test_git_file_listing_generated_cases',
+        'log_safe': 'fuzzed by test_scanner_output_generated_cases',
+        'print_summary': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'markdown': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'sarif_document': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'Destination.__init__': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'Destination.close': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'folder_handle': 'reads no untrusted input: opens the folder of an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'identity': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'entry': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'recheck': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'temporary_name': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'staged': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'placed': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'discard': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'same_file': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'has_other_name': 'reads no untrusted input: lists the folder of an output file the person running the scan named to find another name for the file: an output they chose (options are out of F-5.6)',
+        'has_other_name.<locals>.stop': 'reads no untrusted input: the error callback of that listing',
+        'write_problem': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'output_clash': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'workflow_commands': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'workflow_commands.<locals>.escaped': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'skipped_note': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'floor_note': 'reads no untrusted input: words a note about the --severity-floor option, written by the person who runs the scan',
+        'record_id': 'reads no untrusted input: --accept-risk and --revoke-risk numbers, written by the person who runs the scan (options are out of F-5.6)',
+        'expiry': 'reads no untrusted input: --until, written by the person who runs the scan (options are out of F-5.6)',
+        'plain_text': 'fuzzed by test_scanner_output_generated_cases',
+        'arguments': 'reads no untrusted input: command-line options, written by the person who runs the scan (F-5.6, Out of scope)',
+        'store_action_options': 'reads no untrusted input: command-line options, written by the person who runs the scan (F-5.6, Out of scope)',
+        'store_action_usage': 'reads no untrusted input: command-line options, written by the person who runs the scan (F-5.6, Out of scope)',
+        'store_action_usage.<locals>.flag': 'reads no untrusted input: command-line options, written by the person who runs the scan (F-5.6, Out of scope)',
+        'unusable_files': 'fuzzed by test_git_file_listing_generated_cases',
+        'time_limit': 'reads no untrusted input: sets a timer; reads nothing',
+        'time_limit.<locals>.expired': 'reads no untrusted input: sets a timer; reads nothing',
+        'scanner_time': 'reads no untrusted input: sets a timer; reads nothing',
+        'scanned': 'fuzzed by test_scanner_output_generated_cases',
+        'scanned.<locals>.scan_base': 'fuzzed by test_git_output_scanned_base_generated_cases',
+        'labelled': 'fuzzed by test_scanner_output_generated_cases',
+        'read_report': 'fuzzed by test_sarif_report_generated_cases',
+        'imported': 'fuzzed by test_sarif_report_generated_cases',
+        'imported.<locals>.scan_base': 'fuzzed by test_sarif_report_generated_cases',
+        'store_scope': 'fuzzed by test_store_generated_cases',
+        'store_changed': 'fuzzed by test_store_generated_cases',
+        'stored': 'fuzzed by test_store_generated_cases',
+        'decided': 'fuzzed by test_store_generated_cases',
+        'store_action': 'fuzzed by test_store_generated_cases',
+        'print_findings': 'fuzzed by test_scanner_output_generated_cases',
+        'output_error': 'reads no untrusted input: formats findings the parsers already accepted into output, and reads nothing from outside the process; its escaping of untrusted text is tested in tests/test_scan_repo.py',
+        'read_back': 'reads no untrusted input: reads the --markdown file the person running the scan named, to put it back after an error: an output they chose, not input to the scan',
+        'write_outputs': 'reads no untrusted input: handles an output file the person running the scan named: an output they chose, not input to the scan (options are out of F-5.6)',
+        'print_report': 'fuzzed by test_scanner_output_generated_cases',
+        'main': 'fuzzed by test_sarif_report_generated_cases',
+        'checked_run': 'fuzzed by test_git_output_generated_cases',
+    },
+    'trusted_rules.py': {},
+    'worker.py': {
+        'find_existing_check': F57 + 'GitHub answers and stored queue values',
+        'expand_base_push': F57 + 'GitHub answers and stored queue values',
+        'process_job': F57 + 'GitHub answers and stored queue values',
+        'run': F57 + 'GitHub answers and stored queue values',
+    },
+}
+
+# The search rule: a function is flagged as a reader when its code calls or refers to a reading name, by whatever route it
+# was reached: dotted (`io.open`, `Path.read_text`, `linecache.getline`), through an import alias, through an assignment
+# (`reader = path.read_bytes`), by `getattr(obj, 'read')` with a constant name, or as a bare name passed along
+# (`map(open, names)`, `partial(open, mode='rb')`). It is a second guard on top of the table, not the inventory: a flagged
+# function may not be marked 'reads no untrusted input'. READING_NAMES maps each name to the module roots it counts for
+# (None: any object, as a method).
 READING_NAMES = {name: None for name in (
     'open', 'fdopen', 'urlopen', 'urlretrieve', 'Popen', 'communicate', 'execute', 'executemany', 'executescript',
     'cursor', 'read', 'readline', 'readlines', 'readinto', 'read_bytes', 'read_text', 'iterdir', 'rglob', 'glob',
-    'scandir', 'git', 'fromfile', 'recv', 'recvfrom', 'mmap', 'getsource', 'readfp', 'read_file', 'read_string', 'popen')}
+    'scandir', 'git', 'fromfile', 'recv', 'recvfrom', 'mmap', 'getsource', 'readfp', 'read_file', 'read_string', 'popen',
+    'getline', 'getlines', 'FileIO', 'pread', 'preadv', 'readv', 'namelist', 'extractall', 'ZipFile', 'TarFile')}
 READING_NAMES.update({name: {'subprocess', 'os'} for name in ('run', 'call', 'check_output', 'check_call', 'getoutput',
                                                               'getstatusoutput', 'system')})
 READING_NAMES.update({name: {'json', 'pickle', 'marshal', 'yaml', 'tomllib', 'plistlib'} for name in ('load', 'loads')})
-READING_NAMES.update({'connect': {'sqlite3', 'socket'}, 'input': {''}, 'walk': {'os'}, 'fwalk': {'os'}, 'listdir': {'os'},
-                      'copyfile': {'shutil'}, 'copyfileobj': {'shutil'}, 'copy': {'shutil'}, 'copy2': {'shutil'},
-                      'unpack_archive': {'shutil'}, 'import_module': {'importlib'}, 'exec_module': None})
-STREAM_NAMES = {'sys.stdin'}
+READING_NAMES.update({'connect': {'sqlite3', 'socket'}, 'input': {'', 'fileinput'}, 'walk': {'os'}, 'fwalk': {'os'},
+                      'listdir': {'os'}, 'copyfile': {'shutil'}, 'copyfileobj': {'shutil'}, 'copy': {'shutil'},
+                      'copy2': {'shutil'}, 'unpack_archive': {'shutil'}, 'import_module': {'importlib'},
+                      'exec_module': None})
+STREAM_NAMES = {'sys.stdin', 'sys.__stdin__'}
+READING_MODULES = {'linecache', 'fileinput'}          # any name from these modules reads a file
+BARE_READERS = {'open', 'fdopen', 'popen', 'Popen', 'FileIO'}      # a bare reference counts: it is handed on to be called
 NOT_THE_INVENTORY = {'tests', 'deploy', 'node_modules', 'build', 'dist', '__pycache__'}
-
-# The functions the generated cases reach, and the driver whose cases reach them. The first seven are the item's own
-# list that the search rule cannot see (they parse bytes already read).
-COVERED = {
-    'scan_repo.py:read_report': 'sarif', 'analyzers/sarif_import.py:load_report': 'sarif',
-    'analyzers/triage.py:added_lines': 'git', 'analyzers/semgrep_runner.py:_validate_results': 'scanner',
-    'analyzers/semgrep_runner.py:_normalize_results': 'scanner', 'scan_repo.py:git': 'git',
-    'scan_repo.py:changes_since': 'git', 'scan_repo.py:stage_base': 'git', 'scan_repo.py:source_files': 'listing',
-    'analyzers/sarif_import.py:_parse': 'sarif', 'analyzers/semgrep_runner.py:_bounded_container_run': 'scanner',
-    'analyzers/semgrep_runner.py:_parse_json_or_raise': 'scanner', 'analyzers/semgrep_runner.py:run_semgrep': 'scanner',
-    'analyzers/semgrep_runner.py:add_fingerprints': 'source',
-    'analyzers/finding_store.py:_transaction': 'store', 'analyzers/finding_store.py:_check': 'store',
-    'analyzers/finding_store.py:_read_store': 'store', 'analyzers/finding_store.py:_record': 'store',
-    'analyzers/finding_store.py:_decide': 'store', 'analyzers/finding_store.py:accept_risk': 'store',
-    'analyzers/finding_store.py:revoke_risk': 'store', 'analyzers/finding_store.py:adopt_baseline': 'store',
-    'analyzers/finding_store.py:open_findings': 'store', 'analyzers/finding_store.py:_adoptable': 'store',
-    'analyzers/semgrep_runner.py:_rows': 'source',
+# Flagged by the search rule, and yet reading nothing a scan's input is: the output files the person running the scan named
+# and the installed scanner's launcher (F-5.6 Out of scope).
+NOT_INPUT_THOUGH_THEY_READ = {
+    'scan_repo.py:folder_handle', 'scan_repo.py:staged', 'scan_repo.py:has_other_name', 'scan_repo.py:read_back',
+    'analyzers/semgrep_runner.py:_spaced_interpreter', 'analyzers/semgrep_runner.py:_launcher_is_usable',
+    'check_lock.py:main',
 }
-EXCLUDED = {
-    'scan_repo.py:folder_handle': 'opens the folder of an output file the person running the scan named: an output they chose, '
-                                  'not input to the scan (options are out of F-5.6)',
-    'scan_repo.py:staged': 'writes an output file the person running the scan named: an output they chose, not input to the scan '
-                           '(options are out of F-5.6)',
-    'scan_repo.py:has_other_name': 'lists the scanned folder to find another name for an output file the person running the scan '
-                                   'named: an output they chose (options are out of F-5.6)',
-    'scan_repo.py:read_back': 'reads the --markdown file the person running the scan named, to put it back after an error: an '
-                              'output they chose, not input to the scan (options are out of F-5.6)',
-    'scan_repo.py:write_outputs': 'reads the --markdown file the person running the scan named, to put it back after an '
-                                  'error: an output they chose, not input to the scan (options are out of F-5.6)',
-    'analyzers/finding_store.py:_migrate': 'runs MIGRATIONS, statements written in this project, after _check has validated '
-                                           'the stored schema version, which the version cases cover',
-    'analyzers/finding_store.py:_mark_fixed': 'writes the status of rows _read_store has already validated',
-    'analyzers/finding_store.py:_event': 'writes a lifecycle event for rows _read_store has already validated',
-    'analyzers/finding_store.py:_saw': 'writes a run-finding row for rows _read_store has already validated',
-    'analyzers/semgrep_runner.py:_spaced_interpreter': 'reads the installed scanner launcher, which the person who runs the scan '
-                                                       'installed (F-5.6, Out of scope)',
-    'analyzers/semgrep_runner.py:_launcher_is_usable': 'reads the installed scanner launcher, which the person who runs the scan '
-                                                       'installed (F-5.6, Out of scope)',
-    'analyzers/semgrep_runner.py:_confirm_container_cleanup': "asks docker about the deployment worker's own container: the GitHub "
-                                                              'App path (F-5.7)',
-    'analyzers/semgrep_runner.py:verify_docker_sandbox': "reads docker's answers for the deployment worker: the GitHub App path (F-5.7)",
-}
-EXCLUDED_MODULES = {
-    'app.py': 'the GitHub App: webhook bodies and GitHub answers (F-5.7)',
-    'worker.py': 'the durable worker: GitHub answers and stored queue values (F-5.7)',
-    'job_store.py': 'the durable queue: stored queue values (F-5.7)',
-    'job_payload.py': 'the durable queue: job fields taken from a webhook (F-5.7)',
-    'manage_jobs.py': 'the operator command for the durable queue (F-5.7)',
-    'queue_maintenance.py': 'the durable queue file that maintenance inspects (F-5.7)',
-    'check_lock.py': "reads this project's own lock file (F-5.6, Out of scope)",
-    'trusted_rules.py': "the project's own rules (F-5.6, Out of scope)",
-}
+FUNCTION_KINDS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def functions_of(tree):
-    """The functions a module defines, its classes' methods at any depth, and `<module>`: its own top-level code. A
-    function inside another is part of that one."""
-    def walk(body):
-        for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                yield node.name, node
-            elif isinstance(node, ast.ClassDef):
-                yield from walk(node.body)
+    """{qualified name: node} for every function of a module: methods at any depth as `Class.method`, a function
+    inside another as `outer.<locals>.inner`, whatever block (`if`, `try`, `with`, `for`) it is written in."""
+    found = {}
 
-    yield from walk(tree.body)
-    top = ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
-                                                                      ast.Import, ast.ImportFrom))], type_ignores=[])
-    yield '<module>', top
+    def walk(body, prefix):
+        for node in body:
+            if isinstance(node, FUNCTION_KINDS):
+                found[prefix + node.name] = node
+                walk(node.body, f'{prefix}{node.name}.<locals>.')
+            elif isinstance(node, ast.ClassDef):
+                walk(node.body, f'{prefix}{node.name}.')
+            else:
+                for part in ('body', 'orelse', 'finalbody'):
+                    walk(getattr(node, part, None) or [], prefix)
+                for handler in getattr(node, 'handlers', []) + getattr(node, 'cases', []):
+                    walk(handler.body, prefix)
+
+    walk(tree.body, '')
+    return found
 
 
 def aliases_of(tree):
@@ -1854,45 +2207,142 @@ def reads_input(node, aliases):
             real = (f'{aliases[first]}.{rest}'.rstrip('.') if first in aliases else name)
             root, _, last = real.rpartition('.')
             roots = READING_NAMES.get(last, False)
-            if real in STREAM_NAMES or (roots is None and (root or isinstance(inner, ast.Call))) or \
+            if real in STREAM_NAMES or real.split('.')[0] in READING_MODULES or \
+                    (roots is None and (root or isinstance(inner, ast.Call) or last in BARE_READERS)) or \
                     (roots and root.split('.')[0] in roots) or (roots and not root and '' in roots):
                 return True
     return False
 
 
-def readers_in(source, relative):
-    """The functions of the module text `source`, named 'folder/file.py:name', that read, by the search rule above."""
-    tree = ast.parse(source)
-    aliases = aliases_of(tree)
-    return {f'{relative}:{name}' for name, node in functions_of(tree) if reads_input(node, aliases)}
-
-
-def inventory_files():
-    for path in sorted(ROOT.rglob('*.py')):
-        relative = path.relative_to(ROOT)
+def inventory_files(root=ROOT):
+    for path in sorted(Path(root).rglob('*.py')):
+        relative = path.relative_to(root)
         if not (NOT_THE_INVENTORY & set(relative.parts) or any(part.startswith('.') for part in relative.parts)):
             yield path, relative.as_posix()
 
 
-def reading_functions():
-    """Every function the search rule finds outside tests/ and deploy/, as 'folder/file.py:name'."""
-    found = set()
-    for path, relative in inventory_files():
-        found |= readers_in(path.read_text(), relative)
+def parsed_functions(root=ROOT):
+    """{'folder/file.py:Qualified.name': (node, whether the search rule flags it)} for every function under `root`."""
+    found = {}
+    for path, relative in inventory_files(root):
+        tree = ast.parse(path.read_text())
+        aliases = aliases_of(tree)
+        for name, node in functions_of(tree).items():
+            found[f'{relative}:{name}'] = (node, reads_input(node, aliases))
     return found
 
 
-def test_inventory_every_function_that_reads_untrusted_input_is_covered_or_excluded_with_a_reason():
-    found = reading_functions()
-    known = set(COVERED) | set(EXCLUDED)
-    unlisted = sorted(name for name in found - known if name.split(':')[0] not in EXCLUDED_MODULES)
-    assert not unlisted, ('these functions read git output, scanner output, a SARIF report, stored values or source bytes, and are '
-                          f'neither reached by the generated cases nor excluded with a reason in this file: {unlisted}')
-    assert all(reason.strip() for reason in [*EXCLUDED.values(), *EXCLUDED_MODULES.values()])
-    # an entry that names no function, or a module that is gone, is stale
-    defined = {f'{relative}:{name}' for path, relative in inventory_files() for name, _ in functions_of(ast.parse(path.read_text()))}
-    assert sorted(known - defined) == [], 'listed functions that do not exist'
-    assert sorted(m for m in EXCLUDED_MODULES if not (ROOT / m).exists()) == [], 'listed modules that do not exist'
+def table_entries(table=None):
+    return {f'{module}:{name}': claim for module, names in (table or INVENTORY).items() for name, claim in names.items()}
+
+
+def inventory_problems(root=ROOT, table=None):
+    """What is wrong with the table for the source under `root`, one line each; [] when it is right."""
+    entries, functions = table_entries(table), parsed_functions(root)
+    test_names = {n.name for n in ast.walk(ast.parse(Path(__file__).read_text())) if isinstance(n, FUNCTION_KINDS)}
+    problems = [f'{name}: defined, and not in the table' for name in sorted(functions.keys() - entries.keys())]
+    problems += [f'{name}: in the table, and no such function' for name in sorted(entries.keys() - functions.keys())]
+    for name, claim in sorted(entries.items()):
+        if name not in functions:
+            continue
+        if claim.startswith('fuzzed by '):
+            if not claim[10:].startswith('test_') or claim[10:] not in test_names:
+                problems.append(f'{name}: {claim!r} names no test in this file')
+        elif claim.startswith('reads no untrusted input: ') or claim.startswith(F57):
+            reason = claim.split(': ', 1)[1]
+            if len(reason.strip()) < 10 or '\n' in claim:
+                problems.append(f'{name}: the reason is missing or is not one line')
+            elif functions[name][1] and claim.startswith('reads') and name not in NOT_INPUT_THOUGH_THEY_READ:
+                problems.append(f'{name}: reads (by the search rule) and is marked as reading no untrusted input')
+        else:
+            problems.append(f'{name}: the entry is not "fuzzed by <test>", "reads no untrusted input: <reason>" or the F-5.7 deferral')
+    return problems
+
+
+def copy_source(destination):
+    """A scratch copy of every module the inventory covers, under `destination`; returns it."""
+    for path, relative in inventory_files():
+        (destination / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, destination / relative)
+    return destination
+
+
+def test_inventory_every_function_outside_tests_and_deploy_is_in_the_table_exactly_once(capsys):
+    assert inventory_problems() == []
+    entries = table_entries()
+    assert len(entries) == sum(len(names) for names in INVENTORY.values()), 'a function is listed twice'
+    counts = {kind: sum(claim.startswith(kind) for claim in entries.values())
+              for kind in ('fuzzed by', 'reads no untrusted input', 'deferred to F-5.7')}
+    assert sum(counts.values()) == len(entries) == len(parsed_functions())
+    with capsys.disabled():
+        print(f'\ninventory: {len(entries)} functions; ' + '; '.join(f'{kind}: {count}' for kind, count in counts.items()))
+
+
+def test_inventory_every_function_the_previous_report_named_as_a_reader_is_fuzzed_by_a_test_that_exists():
+    named = ['scan_repo.py:read_report', 'analyzers/sarif_import.py:load_report', 'analyzers/triage.py:added_lines',
+             'analyzers/semgrep_runner.py:_validate_results', 'analyzers/semgrep_runner.py:_normalize_results',
+             'scan_repo.py:git', 'scan_repo.py:changes_since', 'scan_repo.py:stage_base', 'scan_repo.py:source_files',
+             'analyzers/sarif_import.py:_parse', 'analyzers/semgrep_runner.py:_bounded_container_run',
+             'analyzers/semgrep_runner.py:_parse_json_or_raise', 'analyzers/semgrep_runner.py:run_semgrep',
+             'analyzers/semgrep_runner.py:add_fingerprints', 'analyzers/semgrep_runner.py:_rows',
+             'analyzers/finding_store.py:_transaction', 'analyzers/finding_store.py:_check',
+             'analyzers/finding_store.py:_read_store', 'analyzers/finding_store.py:_record',
+             'analyzers/finding_store.py:_decide', 'analyzers/finding_store.py:accept_risk',
+             'analyzers/finding_store.py:revoke_risk', 'analyzers/finding_store.py:adopt_baseline',
+             'analyzers/finding_store.py:open_findings', 'analyzers/finding_store.py:_adoptable',
+             'analyzers/finding_store.py:_mark_fixed', 'analyzers/finding_store.py:decisions']
+    entries = table_entries()
+    assert [n for n in named if not entries.get(n, '').startswith('fuzzed by test_')] == []
+    # every function the search rule flags is fuzzed, deferred, or on the short list of output and launcher readers
+    flagged = {n for n, (_, flag) in parsed_functions().items() if flag}
+    assert sorted(n for n in flagged if entries[n].startswith('reads no untrusted input')
+                  and n not in NOT_INPUT_THOUGH_THEY_READ) == []
+
+
+PLANTS = {                  # a function written into a scratch copy of a module: (its qualified name, its source)
+    'linecache.getline': ('planted', 'import linecache\n\ndef planted(path, line):\n    return linecache.getline(path, line)\n'),
+    'fileinput.input': ('planted', 'import fileinput\n\ndef planted(path):\n    return [row for row in fileinput.input(path)]\n'),
+    'open(...).read()': ('planted', 'def planted(path):\n    return open(path).read()\n'),
+    'a function that reads nothing': ('planted', 'def planted(a, b):\n    return a + b\n'),
+    'a method of a nested class': ('A.B.planted', 'class A:\n    class B:\n        def planted(self):\n            return 1\n'),
+    'a function inside a try block': ('planted', 'try:\n    def planted():\n        return 1\nexcept ImportError:\n    pass\n'),
+}
+
+
+@pytest.mark.parametrize('module', ['scan_repo.py', 'analyzers/triage.py', 'analyzers/finding_store.py', 'app.py'])
+@pytest.mark.parametrize('plant', sorted(PLANTS))
+def test_inventory_fails_naming_a_function_planted_in_a_scratch_copy_of_a_module(plant, module, tmp_path):
+    copy_source(tmp_path)
+    assert inventory_problems(tmp_path) == []
+    name, text = PLANTS[plant]
+    with open(tmp_path / module, 'a') as handle:
+        handle.write('\n\n' + text)
+    assert inventory_problems(tmp_path) == [f'{module}:{name}: defined, and not in the table']
+
+
+def test_inventory_fails_naming_a_function_deleted_from_a_scratch_copy_of_a_module(tmp_path):
+    copy_source(tmp_path)
+    path = tmp_path / 'analyzers' / 'triage.py'
+    path.write_text(path.read_text().replace('def severity_rank(', 'def severity_rank_renamed('))
+    assert sorted(inventory_problems(tmp_path)) == [
+        'analyzers/triage.py:severity_rank: in the table, and no such function',
+        'analyzers/triage.py:severity_rank_renamed: defined, and not in the table']
+    (tmp_path / 'check_lock.py').unlink()
+    assert any(p.startswith('check_lock.py:main: in the table') for p in inventory_problems(tmp_path))
+
+
+def test_inventory_fails_a_reader_marked_as_reading_no_untrusted_input_and_a_claim_with_no_test(tmp_path):
+    copy_source(tmp_path)
+    with open(tmp_path / 'analyzers' / 'triage.py', 'a') as handle:
+        handle.write('\n\n' + PLANTS['linecache.getline'][1])
+    table = {**INVENTORY, 'analyzers/triage.py': {**INVENTORY['analyzers/triage.py'],
+                                                 'planted': 'reads no untrusted input: it only looks like it reads'}}
+    assert inventory_problems(tmp_path, table) == ['analyzers/triage.py:planted: reads (by the search rule) and is marked as '
+                                                   'reading no untrusted input']
+    table['analyzers/triage.py']['planted'] = 'fuzzed by test_that_does_not_exist'
+    assert 'names no test in this file' in inventory_problems(tmp_path, table)[0]
+    table['analyzers/triage.py']['planted'] = 'reads no untrusted input: '
+    assert 'the reason is missing' in inventory_problems(tmp_path, table)[0]
 
 
 PLANTED_READERS = {
@@ -1905,8 +2355,17 @@ PLANTED_READERS = {
     'a subprocess through from-import': 'from subprocess import check_output as out\ndef planted():\n    return out(["git", "log"])\n',
     'sqlite3 in a method of a nested class': 'import sqlite3\nclass A:\n    class B:\n        def planted(self, p):\n            return sqlite3.connect(p)\n',
     'standard input': 'import sys\ndef planted():\n    return [line for line in sys.stdin]\n',
-    'top-level code': 'import json\nDATA = json.load(open("x.json"))\n',
+    'the original standard input': 'import sys\ndef planted():\n    return sys.__stdin__.read()\n',
     'a directory listing': 'from os import scandir\ndef planted(p):\n    return [e.name for e in scandir(p)]\n',
+    'linecache': 'import linecache\ndef planted(p, n):\n    return linecache.getline(p, n)\n',
+    'linecache from-import': 'from linecache import getline\ndef planted(p, n):\n    return getline(p, n)\n',
+    'fileinput': 'import fileinput\ndef planted(p):\n    return list(fileinput.input(p))\n',
+    'open handed to map': 'def planted(names):\n    return list(map(open, names))\n',
+    'open handed to partial': 'import functools\ndef planted():\n    return functools.partial(open, mode="rb")\n',
+    'io.FileIO': 'import io\ndef planted(p):\n    return io.FileIO(p).read()\n',
+    'os.pread': 'import os\ndef planted(fd):\n    return os.pread(fd, 10, 0)\n',
+    'os.readv': 'import os\ndef planted(fd, buffers):\n    return os.readv(fd, buffers)\n',
+    'zipfile names': 'import zipfile\ndef planted(p):\n    return zipfile.ZipFile(p).namelist()\n',
 }
 NOT_READERS = {
     'arithmetic': 'def not_a_reader(a, b):\n    return a + b\n',
@@ -1915,42 +2374,58 @@ NOT_READERS = {
 }
 
 
+def flagged_in(source):
+    tree = ast.parse(source)
+    aliases = aliases_of(tree)
+    return {name for name, node in functions_of(tree).items() if reads_input(node, aliases)}
+
+
 @pytest.mark.parametrize('form', sorted(PLANTED_READERS))
 def test_inventory_rule_finds_a_reader_written_in_each_planted_form(form):
-    found = readers_in(PLANTED_READERS[form], 'planted.py')
-    assert found and all(name.startswith('planted.py:') for name in found), f'the search rule does not see: {form}'
+    assert flagged_in(PLANTED_READERS[form]), f'the search rule does not see: {form}'
 
 
 @pytest.mark.parametrize('form', sorted(NOT_READERS))
 def test_inventory_rule_does_not_flag_code_that_reads_nothing(form):
-    assert readers_in(NOT_READERS[form], 'planted.py') == set()
+    assert flagged_in(NOT_READERS[form]) == set()
 
 
-def test_inventory_every_covered_function_is_reached_by_the_generated_cases(project, tmp_path, scanner, git_scan, stored, source,
-                                                                           listing_scan, monkeypatch):
-    reached = {}
-    for key in COVERED:
-        file, name = key.split(':')
-        original = getattr(importlib.import_module(file[:-3].replace('/', '.')), name)
+def test_inventory_every_fuzzed_function_is_reached_by_the_generated_cases(project, tmp_path, scanner, git_scan, stored, source,
+                                                                          listing_scan):
+    wanted = {name.partition(':')[0] + ':' + name.partition(':')[2] for name, claim in table_entries().items()
+              if claim.startswith('fuzzed by ')}
+    root = str(ROOT)
+    reached = set()
+    skip = {os.path.join(root, 'tests'), os.path.join(root, 'deploy')}
 
-        def wrapper(*args, _original=original, _key=key, **options):
-            reached[_key] = reached.get(_key, 0) + 1
-            return _original(*args, **options)
-        wrapper = functools.wraps(original)(wrapper)
-        for module in list(sys.modules.values()):
-            for attribute, value in list(getattr(module, '__dict__', {}).items()):
-                if value is original:
-                    monkeypatch.setattr(module, attribute, wrapper)
+    def profiler(frame, event, argument):
+        if event == 'call':
+            file = frame.f_code.co_filename
+            if file.startswith(root) and not file.startswith(tuple(skip)):
+                reached.add(f'{os.path.relpath(file, root)}:{frame.f_code.co_qualname}')
     small = Fuzz(SEED)
-    drive_sarif(small, project, tmp_path, 8)
-    drive_scanner(small, scanner, 8)
-    drive_git(small, git_scan, 8)
-    drive_store(small, stored, 8)
-    drive_source(small, source, 8)
-    for kind in ('malformed', 'wrong-type', 'nested', 'lookalike'):
-        small.run(f'git listing {kind}', 8, lambda number, rng: listing_scan(mutate_listing(rng, kind, listing_git())))
-    missing = sorted(set(COVERED) - set(reached))
-    assert not missing, f'functions the inventory lists as covered that the generated cases never called: {missing}'
+    sys.setprofile(profiler)
+    threading.setprofile(profiler)           # the scanner's output is drained on threads
+    try:
+        for action in range(len(stored.actions)):      # one valid store through every command: runs, events, fixed findings
+            stored.fresh()
+            stored.run(action)
+        drive_sarif(small, project, tmp_path, 8)
+        read_or_refused(b'{"version": "2.1.0", "runs": NaN}')
+        drive_scanner(small, scanner, 30)
+        drive_git(small, git_scan, 30)
+        drive_store(small, stored, 24)
+        drive_source(small, source, 30)
+        drive_scanned_base(small, listing_scan, 12)
+        drive_tree_shapes(small, scanner, tmp_path, 16)
+        drive_fixed(small, scanner, listing_scan, tmp_path, 16)
+        for kind in ('malformed', 'wrong-type', 'nested', 'lookalike'):
+            small.run(f'git listing {kind}', 30, lambda number, rng: listing_scan(mutate_listing(rng, kind, listing_git())))
+    finally:
+        sys.setprofile(None)
+        threading.setprofile(None)
+    missing = sorted(wanted - reached)
+    assert not missing, f'functions the table says are fuzzed that the generated cases never called: {missing}'
 
 
 def test_every_kind_and_class_ran_at_least_200_generated_cases():
