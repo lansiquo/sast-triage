@@ -36,7 +36,7 @@ All five inputs are optional (defaults shown):
 |---|---|---|
 | `path` | `.` | Directory to scan |
 | `base` | `""` | Ref to compare with. Empty: the pull request's base branch, or a full scan on other events. `none`: a full scan |
-| `timeout` | `""` | Scanner time limit in seconds, passed as `--timeout`. Empty: 300 seconds |
+| `timeout` | `""` | Scanner time limit in seconds, a whole number of 1 or more, passed as `--timeout`. Empty: 300 seconds |
 | `sarif` | `""` | Also write the findings to this file, passed as `--sarif` |
 | `annotations` | `"false"` | `"true"` adds `--github-annotations`. `"false"` adds nothing. Other values stop the step with exit status 2 |
 
