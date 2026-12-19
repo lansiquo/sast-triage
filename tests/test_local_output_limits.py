@@ -29,3 +29,12 @@ def test_findings_exit_with_empty_results_never_passes(tmp_path, monkeypatch):
                         subprocess.CompletedProcess([], 1, json.dumps(data), ''))
     with pytest.raises(runner.SemgrepInvocationError, match='contradicts'):
         runner.run_semgrep(['main.py'], str(tmp_path), config='/trusted/rules.yaml')
+
+
+def test_a_scanner_that_overflows_its_output_is_killed_not_waited_for(tmp_path):
+    # The scanner writes one full 64 KiB read over the 8 MiB cap and nothing more (so a closed pipe cannot stop it),
+    # then would sleep for a minute. It is killed at the cap, so the run ends with the output-limit error and never waits
+    # out the timeout (which would raise TimeoutExpired).
+    code = 'import sys, time\nsys.stdout.write("x" * (8 * 1024 * 1024 + 65536))\nsys.stdout.flush()\ntime.sleep(60)\n'
+    with pytest.raises(runner.SemgrepInvocationError, match='output exceeded'):
+        runner._bounded_container_run([sys.executable, '-c', code], str(tmp_path), {}, 3)
