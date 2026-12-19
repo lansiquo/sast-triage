@@ -228,7 +228,7 @@ def _transaction(store: str, when: str, create: bool = False):
             if db.in_transaction:
                 db.execute('ROLLBACK')
             raise
-    except (OSError, sqlite3.Error) as error:
+    except (OSError, sqlite3.Error, UnicodeDecodeError) as error:
         if db is not None:
             db.close()
             db = None
@@ -237,7 +237,10 @@ def _transaction(store: str, when: str, create: bool = False):
                 os.unlink(store)
             except OSError:
                 pass
-        raise StoreError(f'cannot use this store: {getattr(error, "strerror", None) or error}') from None
+        # A UnicodeDecodeError: SQLite quoted stored text, such as the schema's, that is not UTF-8.
+        reason = 'unreadable stored data' if isinstance(error, UnicodeDecodeError) else (
+            getattr(error, 'strerror', None) or error)
+        raise StoreError(f'cannot use this store: {reason}') from None
     finally:
         if db is not None:
             db.close()

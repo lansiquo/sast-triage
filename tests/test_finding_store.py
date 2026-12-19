@@ -224,6 +224,19 @@ def empty_sqlite(path):
         db.execute('VACUUM')
 
 
+def damage_byte(path, text, offset):
+    """Overwrite one byte of the store file's copy of `text` with 0xe0, which is not valid UTF-8 there."""
+    data = bytearray(path.read_bytes())
+    assert data.count(text) == 1
+    data[data.index(text) + offset] = 0xe0
+    path.write_bytes(bytes(data))
+
+
+def undecodable_schema(path):
+    # SQLite's message about the damaged schema, raised by PRAGMA quick_check, quotes the bytes that are not UTF-8.
+    damage_byte(valid_store(path), b'CREATE INDEX runs_by_scope ON runs (repository, scope, id)', len('CREATE '))
+
+
 def empty_text(path):
     path.write_text('')
     path.unlink()
@@ -245,6 +258,7 @@ INVALID_STORES = [
                  id='maximum-version'),
     (foreign, 'not a sast-triage store'),
     (empty_sqlite, 'not a sast-triage store'),
+    (undecodable_schema, 'unreadable stored data'),
 ]
 
 
@@ -373,6 +387,23 @@ def test_command_line_fails_closed_on_a_hostile_store_with_no_output_written(tmp
     assert captured.out == '' and 'Traceback' not in captured.err
     assert captured.err.startswith(f'error: cannot record the run in the store {store}, no result issued. ')
     assert len(captured.err.splitlines()) == 1 and reason in captured.err
+    assert store.read_bytes() == before and not summary.exists() and not sarif.exists()
+
+
+def test_stored_text_that_is_not_utf8_fails_closed_when_the_scan_reaches_it(tmp_path, clock, capsys, monkeypatch):
+    # The damaged CHECK text passes PRAGMA quick_check; SQLite quotes it when marking the finding fixed is refused.
+    root = work_tree(tmp_path / 'repo', {'app.py': 'x = 1'})
+    store = tmp_path / 'findings.db'
+    record_run(str(store), 'acme/web', f'{scan_repo.SCAN_SCOPE}, severity floor none', True, [finding()], now=DAY[0])
+    damage_byte(store, b"status IN ('open', 'fixed')", len("status IN ('open', 'fi"))
+    before = store.read_bytes()
+    monkeypatch.setattr(scan_repo, 'run_semgrep', lambda *args, **kwargs: [])   # the run no longer sees the finding
+    summary, sarif = tmp_path / 'summary.md', tmp_path / 'out.sarif'
+    assert main(root, store, '--markdown', str(summary), '--sarif', str(sarif)) == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and 'Traceback' not in captured.err and len(captured.err.splitlines()) == 1
+    assert captured.err == (f'error: cannot record the run in the store {store}, no result issued. '
+                            'cannot use this store: unreadable stored data\n')
     assert store.read_bytes() == before and not summary.exists() and not sarif.exists()
 
 
