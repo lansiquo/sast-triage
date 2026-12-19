@@ -1,0 +1,39 @@
+{
+ "version": "1.189.0",
+ "results": [
+  {
+   "check_id": "js-dangerous-eval",
+   "path": "server.js",
+   "start": {
+    "line": 2,
+    "col": 15,
+    "offset": 92
+   },
+   "end": {
+    "line": 2,
+    "col": 35,
+    "offset": 112
+   },
+   "extra": {
+    "message": "eval() runs code built at runtime (possible code injection)",
+    "metadata": {
+     "cwe": "CWE-95",
+     "owasp": "A03:2021"
+    },
+    "severity": "ERROR",
+    "fingerprint": "requires login",
+    "lines": "requires login",
+    "validation_state": "NO_VALIDATOR",
+    "engine_kind": "OSS"
+   }
+  }
+ ],
+ "errors": [],
+ "paths": {
+  "scanned": [
+   "server.js"
+  ]
+ },
+ "engine_requested": "OSS",
+ "skipped_rules": []
+}

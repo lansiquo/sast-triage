@@ -1,6 +1,7 @@
 """Scanner wrapper: refused configurations, timeouts and untrustworthy output. No scanner is started."""
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -237,3 +238,96 @@ def test_semgrep_runs_with_metrics_off_and_only_the_local_rule_file(tmp_path, mo
     assert cmd.count('--config') == 1 and cmd[cmd.index('--config') + 1] == str(rules)
     assert {'--metrics=off', '--disable-version-check', '--disable-nosem'} <= set(cmd)
     assert env['SEMGREP_SEND_METRICS'] == 'off' and env['SEMGREP_ENABLE_VERSION_CHECK'] == '0'
+
+
+# Semgrep versions the tool's reading of the scanner's JSON is recorded against. Each file in
+# tests/fixtures/semgrep_output/ is real `semgrep --json` output, cut down to one finding of the
+# service-owned rule `js-dangerous-eval` in server.js. Semgrep 1.189.0 differs from 1.79.0 in key
+# order and spacing, `engine_requested`, no `interfile_languages_used`, no `extra.is_ignored`, no
+# `extra.metavars`, and the text "requires login" in `extra.fingerprint` and `extra.lines`; the
+# tool reads none of those.
+SEMGREP_VERSIONS = ('1.79.0', '1.189.0')
+RECORDED = Path(__file__).parent / 'fixtures' / 'semgrep_output'
+EVAL_FINDING = {'path': 'server.js', 'start_line': 2, 'end_line': 2, 'severity': 'HIGH', 'rule_id': 'js-dangerous-eval',
+                'title': 'eval() runs code built at runtime (possible code injection)',
+                'message': 'eval() runs code built at runtime (possible code injection)', 'fix': None,
+                'cwe': 'CWE-95', 'owasp': 'A03:2021', 'confidence': None, 'likelihood': None}
+
+
+def recorded(version, name=''):
+    return json.loads((RECORDED / f'{version}{name}.json').read_text())
+
+
+def scan_recorded(tmp_path, monkeypatch, output, returncode=1):
+    (tmp_path / 'server.js').write_text('const total = eval(req.body.total);\n')
+    monkeypatch.setattr(runner, '_ensure_semgrep_available', lambda: '/fake/semgrep')
+    monkeypatch.setattr(runner, '_bounded_container_run',
+                        lambda *a, **k: subprocess.CompletedProcess([], returncode, json.dumps(output), ''))
+    return runner.run_semgrep(['server.js'], str(tmp_path), config='/trusted/rules.yml')
+
+
+@pytest.mark.parametrize('version', SEMGREP_VERSIONS)
+def test_recorded_output_of_each_semgrep_version_gives_the_same_finding(tmp_path, monkeypatch, version):
+    assert scan_recorded(tmp_path, monkeypatch, recorded(version)) == [EVAL_FINDING]
+
+
+@pytest.mark.parametrize('version', SEMGREP_VERSIONS)
+def test_the_scanner_version_and_unread_keys_do_not_change_a_finding(tmp_path, monkeypatch, version):
+    output = recorded(version)
+    output['version'] = '0.0.1'
+    output['engine_requested'] = 'PRO'
+    output['extra_key'] = {'unread': True}
+    output['results'][0]['extra']['lines'] = 'requires login'
+    assert scan_recorded(tmp_path, monkeypatch, output) == [EVAL_FINDING]
+
+
+@pytest.mark.parametrize('version', SEMGREP_VERSIONS)
+def test_recorded_bad_config_output_is_a_scanner_error_with_any_exit_status(tmp_path, monkeypatch, version):
+    output = recorded(version, '-bad-config')
+    assert output['errors'] and output['results'] == [] and output['paths'] == {'scanned': []}
+    with pytest.raises(runner.SemgrepInvocationError, match='Scanner process failed'):
+        scan_recorded(tmp_path, monkeypatch, output, returncode=7)   # Semgrep's own status for an invalid config
+    for returncode in (0, 1):                                        # a lying status never turns errors into a result
+        with pytest.raises(runner.SemgrepInvocationError, match='Incomplete or invalid'):
+            scan_recorded(tmp_path, monkeypatch, output, returncode)
+
+
+@pytest.mark.parametrize('version', SEMGREP_VERSIONS)
+@pytest.mark.parametrize('returncode', [2, 3, 4, 5, 7, 124, 126, 127, 137, -9])
+def test_only_exit_statuses_0_and_1_are_a_scan_result(tmp_path, monkeypatch, version, returncode):
+    with pytest.raises(runner.SemgrepInvocationError, match='Scanner process failed'):
+        scan_recorded(tmp_path, monkeypatch, recorded(version), returncode)
+
+
+def without(output, path):
+    for key in path[:-1]:
+        output = output[key]
+    del output[path[-1]]
+
+
+@pytest.mark.parametrize('version', SEMGREP_VERSIONS)
+@pytest.mark.parametrize('path', [('results',), ('paths',), ('paths', 'scanned'), ('results', 0, 'check_id'),
+                                  ('results', 0, 'path'), ('results', 0, 'start'), ('results', 0, 'start', 'line'),
+                                  ('results', 0, 'end'), ('results', 0, 'end', 'line'), ('results', 0, 'extra'),
+                                  ('results', 0, 'extra', 'message'), ('results', 0, 'extra', 'severity')])
+def test_a_key_the_tool_reads_going_missing_is_a_scanner_error(tmp_path, monkeypatch, version, path):
+    output = recorded(version)
+    without(output, path)
+    with pytest.raises(runner.SemgrepInvocationError):
+        scan_recorded(tmp_path, monkeypatch, output)
+
+
+@pytest.mark.parametrize('version', SEMGREP_VERSIONS)
+@pytest.mark.parametrize('path, value', [(('results',), {}), (('paths', 'scanned'), 'server.js'),
+                                         (('results', 0, 'start', 'line'), '2'), (('results', 0, 'end', 'line'), 2.0),
+                                         (('results', 0, 'extra', 'severity'), 'FATAL'),
+                                         (('results', 0, 'extra', 'message'), None),
+                                         (('errors',), [{'code': 3, 'type': 'SemgrepError'}])])
+def test_a_key_the_tool_reads_with_the_wrong_type_or_value_is_a_scanner_error(tmp_path, monkeypatch, version, path, value):
+    output = recorded(version)
+    holder = output
+    for key in path[:-1]:
+        holder = holder[key]
+    holder[path[-1]] = value
+    with pytest.raises(runner.SemgrepInvocationError):
+        scan_recorded(tmp_path, monkeypatch, output)
